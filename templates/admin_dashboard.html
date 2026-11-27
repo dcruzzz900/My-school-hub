@@ -1,0 +1,212 @@
+{% extends "base.html" %}{% set v106_page = true %}{% from "partials/v106_banner.html" import v106_banner %}{% from "partials/ann_panel.html" import ann_panel with context %}
+{% block title %}Dashboard — {{ school_name }}{% endblock %}
+{% block content %}
+{% set st = ov.students %}{% set sf = ov.staff %}{% set cp = ov.compilation %}{% set fe = ov.fees %}
+{% macro naira(v) %}{% if v >= 1000000 %}₦{{ '%.1f'|format(v/1000000) }}M{% elif v >= 1000 %}₦{{ '%.0f'|format(v/1000) }}K{% else %}₦{{ '{:,.0f}'.format(v) }}{% endif %}{% endmacro %}
+<div class="ad">
+
+  <!-- Welcome banner -->
+{% set _p = (session.get('name') or '').split() %}{% set _nm %}{% if _p and _p|length > 1 and _p[0].rstrip('.')|lower in ['mr','mrs','ms','miss','dr','prof','engr','chief','sir','madam','pastor','rev'] %}{{ _p[0] }} {{ _p[-1] }}{% else %}{{ _p[0] if _p else 'Administrator' }}{% endif %}{% endset %}
+  {{ v106_banner('admin', _nm|trim, 'Here is an overview of your school system.') }}
+
+  <!-- KPI cards -->
+  <section class="ad-kpis">
+    <article class="ad-kpi k-blue">
+      <div class="ad-kpi-top"><span class="ad-kpi-ico">👥</span><div><span>Students</span><b>{{ '{:,}'.format(st.total) }}</b></div></div>
+      <div class="ad-kpi-gender">
+        <div><b>{{ '{:,}'.format(st.male) }}</b><small>Male ({{ st.male_pct }}%)</small></div>
+        <div><b>{{ '{:,}'.format(st.female) }}</b><small>Female ({{ st.female_pct }}%)</small></div>
+      </div>
+      <a class="ad-kpi-link" href="{{ url_for('admin_students') }}">View Students →</a>
+    </article>
+    <article class="ad-kpi k-green">
+      <div class="ad-kpi-top"><span class="ad-kpi-ico">🧑‍🏫</span><div><span>Staff</span><b>{{ '{:,}'.format(sf.total) }}</b></div></div>
+      <div class="ad-kpi-gender">
+        <div><b>{{ sf.male }}</b><small>Male ({{ sf.male_pct }}%)</small></div>
+        <div><b>{{ sf.female }}</b><small>Female ({{ sf.female_pct }}%)</small></div>
+      </div>
+      <a class="ad-kpi-link" href="{{ url_for('admin_teachers') }}">View Staff →</a>
+    </article>
+    <article class="ad-kpi k-purple">
+      <div class="ad-kpi-top"><span class="ad-kpi-ico">🏫</span><div><span>Classes</span><b>{{ ov.classes }}</b></div></div>
+      <div class="ad-kpi-gender" style="grid-template-columns:1fr"><div><b>{{ x.class_levels or '—' }}</b><small>Active arms</small></div></div>
+      <a class="ad-kpi-link" href="{{ url_for('admin_classes') }}">View Classes →</a>
+    </article>
+    <article class="ad-kpi k-cyan">
+      <div class="ad-kpi-top"><span class="ad-kpi-ico">📚</span><div><span>Subjects</span><b>{{ ov.subjects }}</b></div></div>
+      <div class="ad-kpi-gender" style="grid-template-columns:1fr"><div><b>{{ x.assignments }} class assignments</b><small>Curriculum</small></div></div>
+      <a class="ad-kpi-link" href="{{ url_for('admin_subjects') }}">View Subjects →</a>
+    </article>
+    <article class="ad-kpi k-orange">
+      <div class="ad-kpi-top"><span class="ad-kpi-ico">👨‍👩‍👧</span><div><span>Parents</span><b>{{ '{:,}'.format(ov.parents) }}</b></div></div>
+      <div class="ad-kpi-gender" style="grid-template-columns:1fr"><div><b>{{ x.parents_linked }} linked</b><small>{{ x.parents_pending }} pending</small></div></div>
+      <a class="ad-kpi-link" href="{{ url_for('admin_parents') }}">View Parents →</a>
+    </article>
+    <article class="ad-kpi k-fees">
+      <div class="ad-kpi-top"><span class="ad-kpi-ico">💰</span><div><span>School Fees</span><b>{{ naira(fe.expected) }}</b></div></div>
+      <div class="ad-kpi-gender" style="grid-template-columns:1fr"><div title="Expected ₦{{ '{:,.0f}'.format(fe.expected) }} · Collected ₦{{ '{:,.0f}'.format(fe.collected) }} ({{ fe.pct }}%)"><b>{{ fe.pct }}% collected</b><small>{{ naira(fe.collected) }} of {{ naira(fe.expected) }}</small></div></div>
+      <a class="ad-kpi-link" href="{{ url_for('admin_school_fees') }}">View School Fees →</a>
+    </article>
+  </section>
+
+  <!-- Charts row -->
+  <section class="ad-panels">
+    <article class="ad-panel" id="attendance-trend">
+      <header><h2><span class="ni">📅</span> Attendance Trend</h2><a href="{{ url_for('staff_attendance') }}">Details →</a></header>
+      <div class="ch-controls">
+        <div class="seg" role="group" aria-label="Who">
+          <button type="button" data-att-group="students" aria-pressed="true">Students</button>
+          <button type="button" data-att-group="staff" aria-pressed="false">Staff</button>
+        </div>
+        <div class="seg" role="group" aria-label="Period">
+          <button type="button" data-att-range="this_week" aria-pressed="true">This week</button>
+          <button type="button" data-att-range="last_week" aria-pressed="false">Last week</button>
+          <button type="button" data-att-range="last_month" aria-pressed="false">Last month</button>
+          <button type="button" data-att-range="last_year" aria-pressed="false">Last year</button>
+        </div>
+      </div>
+      <div class="ch-note" id="attNote"></div>
+      <div class="chart-wrap" id="attChart"><p class="shc-empty">Loading chart…</p></div>
+    </article>
+
+    <article class="ad-panel">
+      <header><h2><span class="ni">◎</span> Result Compilation</h2><a href="{{ url_for('result_workflow') }}">Manage →</a></header>
+      <div class="ring-wrap">
+        <svg viewBox="0 0 120 120" width="110" height="110" aria-label="Result compilation {{ cp.pct }}%">
+          <circle cx="60" cy="60" r="50" fill="none" stroke="#e5e7eb" stroke-width="12"/>
+          <circle cx="60" cy="60" r="50" fill="none" stroke="#27c25a" stroke-width="12" stroke-dasharray="{{ '%.0f'|format(314 * cp.pct / 100) }} 314" stroke-dashoffset="0" stroke-linecap="round" transform="rotate(-90 60 60)"/>
+          <text x="60" y="56" text-anchor="middle" font-size="22" font-weight="800" fill="#0a2a6b">{{ cp.pct }}%</text>
+          <text x="60" y="74" text-anchor="middle" font-size="10" fill="#5b6b88">complete</text>
+        </svg>
+        <p class="ring-sub" style="margin-top:8px">{{ cp.compiled }} of {{ cp.total }} students have full subject scores this term</p>
+        <div class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ cp.pct }}"><i style="width:{{ cp.pct }}%"></i></div>
+      </div>
+    </article>
+
+    <article class="ad-panel" id="enrol-trend">
+      <header><h2><span class="ni">📈</span> Enrollment Trend</h2><a href="{{ url_for('admin_analytics') }}">Reports →</a></header>
+      <div class="ch-controls">
+        <div class="seg" role="group" aria-label="Group by">
+          <button type="button" data-enrol-mode="term" aria-pressed="true">By term</button>
+          <button type="button" data-enrol-mode="year" aria-pressed="false">By year</button>
+        </div>
+      </div>
+      <div class="chart-wrap" id="enrolChart"><p class="shc-empty">Loading chart…</p></div>
+    </article>
+  </section>
+
+  <section class="ad-panels">
+    <article class="ad-panel" id="level-enrol">
+      <header><h2><span class="ni">🏫</span> Enrolment by Class Level</h2><a href="{{ url_for('admin_classes') }}">Classes →</a></header>
+      <div class="chart-wrap" id="levelChart"><p class="shc-empty">Loading chart…</p></div>
+    </article>
+    <article class="ad-panel">
+      <header><h2><span class="ni">◫</span> Grade Distribution</h2><a href="{{ url_for('admin_analytics') }}">Details →</a></header>
+      <div class="grade-dist">
+        {% for g in x.grades %}<div class="grade-row">
+          <div class="grade-row-top"><b>{{ g.grade }}</b><span>{{ g.pct }}%</span></div>
+          <div class="grade-bar {{ g.cls }}"><i style="width:{{ g.pct }}%"></i></div>
+        </div>{% else %}<p style="padding:16px;color:var(--mut);font-size:.85rem">No scores recorded for this term yet.</p>{% endfor %}
+      </div>
+    </article>
+
+    <article class="ad-panel">
+      <header><h2><span class="ni">✔</span> Pass overview</h2></header>
+      <div class="panel-body" style="font-size:0.9rem;line-height:1.6;color:var(--ink)">
+        {% if x.assessed %}
+        <p><b class="t-ok">{{ x.pass.rate }}%</b> pass rate{% if x.pass.range %} ({{ x.pass.range }}){% endif %} this term.</p>
+        <p style="margin-top:8px"><b class="t-bad">{{ x.pass.fail }}%</b> failed{% if x.pass.fail_grade %} ({{ x.pass.fail_grade }}){% endif %}.{% if x.pass.monitor_grade and x.pass.monitor %} <b class="t-warn">{{ x.pass.monitor }}%</b> scored {{ x.pass.monitor_grade }} — monitor for support.{% endif %}</p>
+        {% else %}<p>No scores recorded for this term yet.</p>{% endif %}
+        <p style="margin-top:8px;color:var(--mut);font-size:0.8rem">Source: same scale as Grading Setup (<a href="{{ url_for('admin_grading') }}">editable</a>).</p>
+      </div>
+    </article>
+  </section>
+
+  <!-- Top Performing Students + Classes Needing Improvement -->
+  <section class="ad-panels">
+    <article class="ad-panel">
+      <header><h2><span class="ni">🏆</span> Top Performing Students</h2><span style="font-size:0.78rem;color:var(--mut)">{{ term.name if term else '' }}</span></header>
+      <div class="table-wrap" style="border:0;box-shadow:none;border-radius:0">
+        <table class="data">
+          <thead><tr><th style="width:60px">Rank</th><th>Student</th><th>Class</th><th>Avg %</th></tr></thead>
+          <tbody>
+            {% for t in x.top %}<tr><td>{{ loop.index }}</td><td><strong>{{ t.name }}</strong></td><td>{{ t.class }}</td><td><b>{{ t.avg }}%</b></td></tr>
+            {% else %}<tr><td colspan="4" style="color:var(--mut)">No scores recorded for this term yet.</td></tr>{% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </article>
+    <article class="ad-panel" id="weak-classes">
+      <header><h2><span class="ni">⚠️</span> Classes Needing Improvement</h2><a href="{{ url_for('admin_analytics') }}">Analytics →</a></header>
+      <div class="table-wrap" style="border:0;box-shadow:none;border-radius:0">
+        <table class="data">
+          <thead><tr><th>Class</th><th>Avg %</th><th>Pass rate</th><th>Failing</th></tr></thead>
+          <tbody>
+            {% for w in x.weak_classes %}<tr><td><strong><a href="{{ url_for('broadsheet', class_id=w.id) }}">{{ w.name }}</a></strong></td><td><b>{{ w.avg }}%</b></td><td>{{ w.pass_rate }}%</td><td><span class="badge badge-red">{{ w.failed }} of {{ w.assessed }}</span></td></tr>
+            {% else %}<tr><td colspan="4" style="color:var(--mut)">{% if x.assessed %}✔ No class is below the target right now.{% else %}No scores recorded for this term yet.{% endif %}</td></tr>{% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <p style="padding:8px 16px 12px;margin:0;font-size:.75rem;color:var(--mut)">Shown when a class average is below 50% or 30%+ of assessed students fail.</p>
+    </article>
+  </section>
+
+  <!-- Quick Access + Activities + Announcements -->
+  <section class="ad-panels ad-panels-bottom">
+    <article class="ad-panel">
+      <header><h2><span class="ni">⚡</span> Quick Access</h2><button type="button" class="qa-toggle-btn" id="qaToggle" aria-controls="adQuick" aria-expanded="false" data-all="View All ({{ 18 }})" data-less="View Less">View All (18)</button></header>
+      <div class="ad-quick" id="adQuick" data-qa-count="{{ 18 }}">
+        <a href="{{ url_for('admin_students') }}"><span class="q-ico">👨‍🎓</span>Students</a>
+        <a href="{{ url_for('classes_list') }}"><span class="q-ico">✏️</span>Score Entry</a>
+        <a href="{{ url_for('classes_list') }}"><span class="q-ico">📋</span>Broadsheet</a>
+        <a href="{{ url_for('staff_attendance') }}"><span class="q-ico">✅</span>Attendance</a>
+        <a href="{{ url_for('timetable_hub') }}"><span class="q-ico">🗓️</span>Timetable</a>
+        <a href="{{ url_for('school_announcements') }}"><span class="q-ico">📢</span>Announce</a>
+        <a href="{{ url_for('admin_school_fees') }}"><span class="q-ico">💰</span>School Fees</a>
+        <a href="{{ url_for('school_billing_portal') }}"><span class="q-ico">◈</span>Billing</a>
+        <a class="qa-extra" href="{{ url_for('admin_analytics') }}"><span class="q-ico">📈</span>Analytics</a>
+        <a class="qa-extra" href="{{ url_for('result_workflow') }}"><span class="q-ico">☑️</span>Result Approval{% if pending_reviews %} <em class="notif-badge">{{ pending_reviews }}</em>{% endif %}</a>
+        <a class="qa-extra" href="{{ url_for('admin_data_completion') }}"><span class="q-ico">🧩</span>Data Completion{% if identity_gap_count %} <em class="notif-badge">{{ identity_gap_count }}</em>{% endif %}</a>
+        <a class="qa-extra" href="{{ url_for('admin_terms') }}"><span class="q-ico">📅</span>Sessions &amp; Terms</a>
+        <a class="qa-extra" href="{{ url_for('staff_profile', user_id=session.get('user_id')) }}"><span class="q-ico">🙂</span>My Profile</a>
+        <a class="qa-extra" href="{{ url_for('admin_class_subjects') }}"><span class="q-ico">📚</span>Assign Subject</a>
+        <a class="qa-extra" href="{{ url_for('score_history_all') }}"><span class="q-ico">🕘</span>Score History</a>
+        <a class="qa-extra" href="{{ url_for('admin_promote') }}"><span class="q-ico">⬆️</span>Promote Students</a>
+        <a class="qa-extra" href="{{ url_for('admin_theme') }}"><span class="q-ico">🎨</span>Themes &amp; Branding</a>
+        <a class="qa-extra" href="{{ url_for('materials') }}"><span class="q-ico">📘</span>Learning Materials</a>
+      </div>
+    </article>
+
+    <article class="ad-panel">
+      <header><h2><span class="ni">🕒</span> Recent Activities</h2><a href="{{ url_for('view_all_activities') }}">View All →</a></header>
+      <ul class="ad-acts">
+        {% for a in activities %}{% set d = (a.description or '')|lower %}
+        <li>
+          <span class="a-ico {{ 'a-green' if 'student' in d or 'admitted' in d else 'a-blue' if 'profile' in d or 'staff' in d or 'score' in d else 'a-purple' if 'fee' in d or 'payment' in d else 'a-orange' }}">{{ '✓' if 'student' in d or 'admitted' in d else '📊' if 'profile' in d or 'staff' in d or 'score' in d else '💰' if 'fee' in d or 'payment' in d else '📄' }}</span>
+          <div><b>{{ a.description }}</b><small>{{ a.actor }} · {{ a.ts }}</small></div>
+        </li>
+        {% else %}<li><div><b>No activities recorded yet.</b></div></li>{% endfor %}
+      </ul>
+    </article>
+
+    {{ ann_panel(url_for('school_announcements'), 'Use the Timetable menu to view class schedules.') }}
+  </section>
+
+  <footer class="ad-foot">
+    <span>© {{ now_local.year }} {{ school_name }}. All rights reserved.</span>
+    <a href="{{ url_for('logout') }}">Logout</a>
+  </footer>
+</div>
+<script>
+(function(){ /* Quick Access: 8 tiles by default; View All / View Less (remembered on this device) */
+  var box=document.getElementById('adQuick'),btn=document.getElementById('qaToggle'); if(!box||!btn) return;
+  var KEY='sh_qa_open';
+  function set(open){box.classList.toggle('show-all',open);btn.setAttribute('aria-expanded',open?'true':'false');btn.textContent=open?btn.getAttribute('data-less'):btn.getAttribute('data-all');}
+  var saved=false; try{saved=localStorage.getItem(KEY)==='1';}catch(e){}
+  set(saved);
+  btn.addEventListener('click',function(){var o=!box.classList.contains('show-all');set(o);try{localStorage.setItem(KEY,o?'1':'0');}catch(e){}});
+})();
+</script>
+<script id="adChartsData" type="application/json">{{ charts|tojson }}</script>
+{% endblock %}
+{% block extra_scripts %}<script src="{{ url_for('static', filename='js/sh-charts.js') }}"></script>{% endblock %}
