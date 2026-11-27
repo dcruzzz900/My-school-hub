@@ -1,0 +1,432 @@
+/* v106 Modern UI/UX -> v111 integration layer.
+   modern.css (verbatim v106) supplies tokens, shell, buttons, cards, badges, KPI, tables.
+   This file only (1) neutralises the legacy v111 shell rules that fight the v106 drawer shell,
+   (2) maps v111 component classes (Bootstrap + .stat-box/.page-heading/...) onto the v106 look,
+   (3) keeps school Theme & Branding colours and Light/Dark mode working. */
+:root{--blue:var(--theme-primary,#1a6fe8);--blue-bright:var(--theme-primary,#1469e6);--font:var(--app-font,'Inter',system-ui,-apple-system,'Segoe UI',sans-serif)}
+html,body{overflow-x:hidden}
+body{font-family:var(--font);background:var(--bg);color:var(--ink)}
+
+/* ---- 1. shell: legacy fixed 252px sidebar / margin-left must not apply ---- */
+.app-shell{display:flex;min-height:100vh;background:none}
+.app-shell .app-sidebar.sidebar{position:fixed;left:0;top:0;bottom:0;width:min(280px,86vw);height:100vh;transform:translateX(-105%);z-index:60;border-right:0;padding:0;margin:0}
+.app-shell .app-sidebar.sidebar.open{transform:translateX(0)}
+.app-main.main,.app-shell .main{margin-left:0!important;flex:1;min-width:0;display:flex;flex-direction:column}
+.sidebar-backdrop{position:fixed;inset:0;background:rgba(5,26,66,.5);z-index:45;opacity:0;pointer-events:none;transition:opacity .2s}
+.sidebar-backdrop.show{opacity:1;pointer-events:auto}
+.sidebar .sidebar-brand.brand{flex-direction:column;padding:18px 14px 12px;gap:6px}
+.sidebar .brand-mark.logo{width:72px;height:72px;border-radius:50%;background:#fff;color:var(--navy);overflow:hidden;display:grid;place-items:center;font-weight:800}
+.sidebar .brand-mark.logo img{width:100%;height:100%;object-fit:contain}
+.sidebar .brand-text h2{margin:0;font-size:1.05rem;line-height:1.2}.sidebar .brand-text h2 b{color:#fff;font-weight:700}
+.sidebar .school-switcher{display:none}
+.sidebar nav a.nav-item{display:flex;align-items:center;gap:10px;margin:2px 10px;padding:9px 14px;color:#eaf1ff;border-radius:10px}
+.sidebar nav a.nav-item .ni{width:1.2em;text-align:center;flex:none}
+.sidebar nav a.nav-item:hover{background:rgba(255,255,255,.1)}
+.sidebar nav a.nav-item.active,.sidebar nav a.nav-item[aria-current=page]{background:#1a6fe8;color:#fff;box-shadow:0 3px 10px rgba(26,111,232,.45)}
+.sidebar nav a.ai-nav em{margin-left:auto;font-style:normal;font-size:.65rem;background:rgba(255,255,255,.2);padding:1px 6px;border-radius:999px}
+.sidebar .notif-badge{margin-left:auto}
+.sidebar-bottom{padding:0 0 14px;border-top:1px solid rgba(255,255,255,.1)}
+.sidebar-bottom .user-mini{display:flex;gap:10px;align-items:center;padding:12px 18px;color:#fff}
+.sidebar-bottom .user-mini small{display:block;color:#cfe0ff;font-size:.72rem}
+.sidebar-bottom .avatar{background:rgba(255,255,255,.2)}
+.sidebar .side-status{margin:10px 12px}
+.topbar{height:auto;position:sticky;top:0;z-index:55;background:#fff;backdrop-filter:none}
+.topbar .top-logo{height:34px;width:auto;border-radius:8px;object-fit:contain;flex:none}
+.topbar-school h1{margin:0}.topbar-school p{margin:0}
+.topbar .top-search{position:relative}
+.topbar .top-search .top-search-results{position:absolute;top:100%;left:0;right:0;margin-top:6px;z-index:70}
+.topbar-notif{position:relative;display:inline-grid;place-items:center;width:38px;height:38px;border-radius:50%;text-decoration:none;font-size:1.15rem}
+.notif-badge{background:var(--red);color:#fff;border-radius:999px;font-size:.62rem;font-weight:700;font-style:normal;padding:1px 6px;line-height:1.3}
+.topbar-notif .notif-badge{position:absolute;top:-2px;right:-2px}
+.avatar{overflow:hidden;text-decoration:none;flex:none}.avatar img{width:100%;height:100%;object-fit:cover}
+.hamburger{display:inline-flex;flex-direction:column;justify-content:center;gap:4px;width:40px;height:40px;padding:0 9px;border:0;border-radius:10px;background:transparent;cursor:pointer;flex:none}
+.hamburger span{display:block;height:2.5px;border-radius:2px;background:var(--navy);transition:transform .2s,opacity .2s}
+.hamburger.open span:nth-child(1){transform:translateY(6.5px) rotate(45deg)}.hamburger.open span:nth-child(2){opacity:0}.hamburger.open span:nth-child(3){transform:translateY(-6.5px) rotate(-45deg)}
+.hamburger.sidebar-toggle{font-size:0}
+main.content{max-width:none;margin:0;padding:18px 20px 32px;flex:1}
+.live-clock{display:none}
+/* legacy mobile tabs (svg + button) -> v106 pill bar */
+.mobile-tabs{display:none}
+@media(max-width:700px){
+ .app-shell{display:block}
+ .topbar{background:linear-gradient(180deg,#1f3fc8,#1a2aa3)!important;border-bottom:0!important}
+ .topbar .hamburger span{background:#fff}
+ .topbar-school h1{color:#fff!important}.topbar-school p{color:rgba(255,255,255,.85)!important}
+ .topbar .theme-toggle,.topbar .text-size-control{display:none}
+ .mobile-tabs{display:flex;position:fixed;left:8px;right:8px;bottom:8px;z-index:40;background:#fff;border-radius:22px;padding:6px 4px 8px;box-shadow:0 -2px 18px rgba(20,40,90,.22);justify-content:space-around}
+ .mobile-tabs a{flex:1;display:flex;flex-direction:column;align-items:center;gap:2px;padding:6px 4px;font-size:.65rem;font-weight:600;color:#64748b;text-decoration:none;position:relative;border-radius:12px}
+ .mobile-tabs a .tab-ico{font-size:1.25rem;line-height:1}.mobile-tabs a.on{color:#1a4fd0}
+ .mobile-tabs a .notif-badge{position:absolute;top:0;right:22%}
+ main.content{padding:12px 12px 96px}
+}
+
+/* ---- portal (parent / student) shells: v106 top bar + tab strip ---- */
+.portal-shell{min-height:100vh}
+.portal-shell>.topbar{position:sticky}
+.portal-tabs{background:#fff;border-bottom:1px solid var(--border);padding:0 24px;display:flex;gap:4px;overflow-x:auto}
+.portal-tabs a{padding:12px 14px;font-size:.85rem;font-weight:500;color:var(--mut);text-decoration:none;white-space:nowrap;border-bottom:2px solid transparent}
+.portal-tabs a.on{font-weight:700;color:var(--blue);border-bottom-color:var(--blue)}
+.portal-tabs a em{font-style:normal;background:var(--red);color:#fff;border-radius:999px;padding:0 6px;font-size:.65rem}
+.portal-shell>main.content{max-width:1000px;margin:0 auto;width:100%}
+.platform-shell.app-shell>.main>main.content{width:100%}
+
+/* ---- 3. dark mode (data-bs-theme=dark) for the v106 shell ---- */
+html[data-bs-theme=dark]{--bg:#12182a;--card:#151c28;--border:#2c3646;--ink:#dde3f0;--mut:#a9b5c6;--navy:#bcd0f5}
+html[data-bs-theme=dark] body{background:#12182a;color:#dde3f0}
+html[data-bs-theme=dark] .topbar{background:#151c28;border-bottom:1px solid #2c3646}
+html[data-bs-theme=dark] .topbar-school h1{color:#bcd0f5}html[data-bs-theme=dark] .topbar-school p{color:#a9b5c6}
+html[data-bs-theme=dark] .hamburger span{background:#bcd0f5}
+html[data-bs-theme=dark] .topbar-search input[type=search]{background-color:#1b2433;border-color:#2c3646;color:#dde3f0}
+html[data-bs-theme=dark] .role-chip{background:#1e2a44;color:#bcd0f5}
+html[data-bs-theme=dark] .avatar{background:#26324a;color:#dde3f0}
+html[data-bs-theme=dark] .card,html[data-bs-theme=dark] .stat-box,html[data-bs-theme=dark] .kpi-mini,html[data-bs-theme=dark] .ad-panel{background:#151c28;border-color:#2c3646}
+html[data-bs-theme=dark] .form-control,html[data-bs-theme=dark] .form-select,html[data-bs-theme=dark] select,html[data-bs-theme=dark] textarea,html[data-bs-theme=dark] input{background:#1b2433;color:#dde3f0;border-color:#3a4558}
+html[data-bs-theme=dark] table.table thead th{background:#20304f}
+html[data-bs-theme=dark] table.table td{border-color:#2c3646;color:#dde3f0}
+html[data-bs-theme=dark] table.table-hover tbody tr:hover{background:#1b2433}
+html[data-bs-theme=dark] .btn-secondary{background:#1b2433;color:#dde3f0;border-color:#3a4558}
+html[data-bs-theme=dark] .portal-tabs{background:#151c28;border-color:#2c3646}
+html[data-bs-theme=dark] .mobile-tabs{background:#151c28}
+html[data-bs-theme=dark] .mobile-tabs a{color:#b0b9ca}html[data-bs-theme=dark] .mobile-tabs a.on{color:#95ace4}
+@media print{.sidebar,.topbar,.mobile-tabs,.portal-tabs,.sidebar-backdrop{display:none!important}main.content{padding:0}}
+
+/* topbar clean-up */
+.topbar{border-bottom:1px solid var(--border)!important;box-shadow:0 1px 0 rgba(15,44,107,.04)!important}
+.topbar .top-search{border:0!important;background:none!important;padding:0!important;box-shadow:none!important;flex:0 1 280px;min-width:140px}
+.topbar .top-search input[type=search]{width:100%}
+.topbar .theme-toggle{width:38px;height:38px;padding:0;border-radius:50%;display:inline-grid;place-items:center;background:#f1f5f9;border:0}
+.visually-hidden,.tt-label.visually-hidden{position:absolute!important;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.topbar .top-actions,.topbar .topbar-actions{display:flex;align-items:center;gap:10px}
+/* drawer: whole sidebar scrolls (legacy nav had its own clipped scroller) */
+.app-shell .app-sidebar.sidebar{overflow-y:auto;overscroll-behavior:contain}
+.app-shell .app-sidebar.sidebar>nav{flex:0 0 auto!important;overflow:visible!important;max-height:none!important;height:auto!important;padding:10px 0 12px}
+.app-shell .app-sidebar.sidebar .sidebar-bottom{margin-top:auto}
+
+
+/* ---- 7. portal shells: top bar layout + floating text-size/theme widget out of the header ---- */
+.portal-shell>.topbar{display:flex;align-items:center;gap:14px;padding:10px 24px}
+.portal-shell>.topbar .topbar-actions{margin-left:auto}
+.portal-tabs .ni{margin-right:6px;opacity:.8}
+body:has(.portal-shell) .theme-fab{top:auto;bottom:18px;right:16px}
+@media(max-width:700px){
+ .portal-shell>.topbar{padding:10px 14px;background:linear-gradient(180deg,#1f3fc8,#1a2aa3)}
+ .portal-shell>.topbar .topbar-school h1{color:#fff}.portal-shell>.topbar .topbar-school p{color:rgba(255,255,255,.85)}
+ body:has(.portal-shell) .theme-fab{bottom:76px}
+ .portal-tabs{padding:0 8px}
+}
+.platform-shell .topbar.platform-top{background:#fff!important;display:flex;align-items:center;gap:14px;padding:10px 20px}
+.platform-shell .topbar.platform-top .topbar-actions{margin-left:auto}
+.platform-shell .topbar-school h1{color:var(--navy)!important}.platform-shell .topbar-school p{color:var(--mut)!important}
+.platform-shell .hamburger span{background:var(--navy)}
+body:has(.platform-shell) .theme-fab{top:auto;bottom:18px;right:16px}
+html[data-bs-theme=dark] .platform-shell .topbar.platform-top{background:#151c28!important}
+@media(max-width:700px){.platform-shell .topbar.platform-top{background:linear-gradient(180deg,#5b21b6,#4c1d95)!important}.platform-shell .topbar-school h1,.platform-shell .topbar-school p{color:#fff!important}.platform-shell .hamburger span{background:#fff}body:has(.platform-shell) .theme-fab{display:none!important}}
+@media(max-width:700px){
+ .portal-shell>.topbar{flex-wrap:nowrap;gap:8px}
+ .portal-shell>.topbar .topbar-school{flex:1;min-width:0;text-align:left}
+ .portal-shell>.topbar .topbar-school h1{font-size:1rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ .portal-shell>.topbar .topbar-actions{margin-left:0;gap:6px}
+ body:has(.portal-shell) .theme-fab{display:none!important}
+}
+@media(max-width:700px){
+ .portal-shell>header.topbar{display:flex!important;flex-direction:row!important;flex-wrap:nowrap!important;align-items:center!important;justify-content:space-between!important;text-align:left!important}
+ .portal-shell>header.topbar .topbar-school{flex:1 1 auto!important;text-align:left!important}
+ .portal-shell>header.topbar .topbar-actions{flex:none!important}
+}
+
+/* dark-mode fixes for the light-mode !important header rules above */
+html[data-bs-theme=dark] .topbar .theme-toggle{background:#26324a;color:#e6ecf8}
+html[data-bs-theme=dark] .platform-shell .topbar-school h1{color:#bcd0f5!important}
+html[data-bs-theme=dark] .platform-shell .hamburger span{background:#bcd0f5}
+html[data-bs-theme=dark] .platform-shell .role-chip{background:#3b2a63!important;color:#e4d4ff!important}
+
+
+/* ---- v111 header controls on v106 pages (legacy CSS is not loaded there) ---- */
+.fs-control{display:inline-flex;gap:4px;align-items:center}
+.fs-control .btn{padding:4px 9px;font-size:.75rem;font-weight:700;border-radius:999px;background:#fff;color:var(--navy);border:1px solid #c5d0e6;box-shadow:none;line-height:1.3}
+.fs-control .btn sup{font-size:.6em;margin-left:1px}
+.theme-toggle{width:38px;height:38px;padding:0;border:0;border-radius:50%;background:#f1f5f9;color:var(--navy);display:inline-grid;place-items:center;cursor:pointer;font-size:1.05rem}
+.theme-toggle .tt-ico::before{content:"\263E"}
+html[data-bs-theme=dark] .theme-toggle .tt-ico::before{content:"\2600"}
+.theme-toggle .tt-label{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+html[data-bs-theme=dark] .fs-control .btn{background:#1b2433;color:#dde3f0;border-color:#3a4558}
+.top-search-results{background:#fff;border:1px solid var(--border);border-radius:12px;box-shadow:var(--shadow);padding:6px;max-height:60vh;overflow:auto}
+.top-search-results[hidden]{display:none}
+html[data-bs-theme=dark] .top-search-results{background:#151c28}
+.flash,.alert{border-radius:12px}
+
+
+/* ---- v112: teacher dashboard additions (inherit v106 look, no redesign) ---- */
+.chart-wrap svg{max-height:300px}
+.ad-quick.qa7{grid-template-columns:repeat(4,minmax(0,1fr))!important}
+@media(max-width:900px){.ad-quick.qa7{grid-template-columns:repeat(3,minmax(0,1fr))!important}}
+@media(max-width:560px){.ad-quick.qa7{grid-template-columns:repeat(2,minmax(0,1fr))!important}}
+@media(max-width:800px){.ad-two{grid-template-columns:1fr!important}}
+.ad-quick a .notif-badge{margin-left:6px}
+/* table captions are added by forms.js for screen readers; keep them accessible but not visible */
+table caption{position:absolute!important;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+/* admin Quick Access: first 8 tiles by default, the rest behind View All / View Less */
+.ad-quick:not(.show-all) .qa-extra{display:none}
+.qa-toggle-btn{background:none;border:0;color:var(--blue);font-weight:700;font-size:.85rem;cursor:pointer;padding:4px 8px;border-radius:8px}
+.qa-toggle-btn:hover{background:#e8f0fe}
+
+/* ======================= V112: typography + font scale (every page) ======================= */
+/* Base text raised for readability (v106 was 15px, legacy 16px -> 17px; 16px on phones to avoid crowding). The A-/A+ choice
+   (data-font-scale 90..150 %) multiplies it. This lives here, not in theme.css, because v106 pages no longer load theme.css. */
+html{--fs-root:17px;--fs-scale:1;font-size:calc(var(--fs-root) * var(--fs-scale));-webkit-text-size-adjust:100%;text-size-adjust:100%}
+html[data-font-scale="90"]{--fs-scale:.9}html[data-font-scale="100"]{--fs-scale:1}html[data-font-scale="115"]{--fs-scale:1.15}
+html[data-font-scale="130"]{--fs-scale:1.3}html[data-font-scale="150"]{--fs-scale:1.5}
+@media(max-width:700px){html{--fs-root:16px}}
+body{line-height:1.55}
+@media print{html{font-size:16px!important;--fs-scale:1!important}}
+/* big text sizes must never break the layout: allow wrapping and let grids reflow */
+.ad-kpi b,.kpi-mini .value,.ad-quick a,.topbar-school h1,.topbar-school p{overflow-wrap:anywhere}
+html[data-font-scale="130"] .ad-kpis,html[data-font-scale="150"] .ad-kpis{grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}
+html[data-font-scale="130"] .ad-panels,html[data-font-scale="150"] .ad-panels,html[data-font-scale="130"] .ad-two,html[data-font-scale="150"] .ad-two{grid-template-columns:1fr!important}
+html[data-font-scale="150"] .topbar-search{display:none}
+
+/* ======================= V112: draggable floating Display settings ======================= */
+#shFab.theme-fab{position:fixed;top:0;left:0;right:auto;bottom:auto;width:48px;height:48px;z-index:1100;display:block!important;touch-action:none}
+#shFab.theme-fab:not(.sh-ready){left:auto;top:auto;right:14px;bottom:84px}
+.sh-fab-btn{width:48px;height:48px;border-radius:50%;border:2px solid #fff;background:var(--navy);color:#fff;font:800 1rem/1 var(--font);letter-spacing:-.02em;box-shadow:0 6px 18px rgba(10,42,107,.38);cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;display:grid;place-items:center;transition:transform .12s,box-shadow .12s}
+.sh-fab-btn:hover{box-shadow:0 8px 22px rgba(10,42,107,.5)}
+.sh-fab-btn:focus-visible{outline:3px solid #93c5fd;outline-offset:2px}
+.sh-fab.sh-dragging .sh-fab-btn{cursor:grabbing;transform:scale(1.1);box-shadow:0 12px 28px rgba(10,42,107,.5)}
+.sh-fab-panel{position:absolute;width:264px;max-width:calc(100vw - 24px);background:#fff;color:var(--ink);border:1px solid var(--border);border-radius:14px;box-shadow:0 14px 36px rgba(10,42,107,.28);padding:12px;display:grid;gap:10px}
+.sh-fab-panel[hidden]{display:none}
+.sh-fab:not(.sh-right) .sh-fab-panel{left:0}.sh-fab.sh-right .sh-fab-panel{right:0}
+.sh-fab:not(.sh-low) .sh-fab-panel{top:calc(100% + 10px)}.sh-fab.sh-low .sh-fab-panel{bottom:calc(100% + 10px)}
+.sh-fab-row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.sh-fab-lbl{font-size:.8rem;font-weight:700;color:var(--mut)}
+.sh-fab-panel .fs-control .btn{min-width:40px;min-height:36px;font-size:.85rem}
+.sh-fab-theme{width:auto!important;height:auto!important;border-radius:999px!important;padding:7px 12px!important;display:inline-flex!important;gap:8px;align-items:center;font-size:.85rem;font-weight:700;background:#f1f5f9;color:var(--navy);border:1px solid #c5d0e6!important}
+.sh-fab-theme .tt-label{position:static!important;width:auto!important;height:auto!important;clip:auto!important;overflow:visible!important;white-space:nowrap}
+.sh-fab-reset{background:none;border:0;color:var(--blue);font-weight:700;font-size:.8rem;cursor:pointer;text-align:right;padding:2px 0}
+html[data-bs-theme=dark] .sh-fab-btn{background:#2b3a5c;border-color:#0f172a;color:#e6ecf8}
+html[data-bs-theme=dark] .sh-fab-panel{background:#151c28;border-color:#2c3646;color:#dde3f0}
+html[data-bs-theme=dark] .sh-fab-theme{background:#1b2433;color:#dde3f0;border-color:#3a4558!important}
+@media(max-width:700px){.sh-fab-panel{width:min(264px,calc(100vw - 24px))}}
+@media print{#shFab{display:none!important}}
+.more-tools>summary{cursor:pointer;list-style:none;padding:14px 16px;font-weight:700;color:var(--navy);display:flex;gap:8px;align-items:center}
+.more-tools>summary::-webkit-details-marker{display:none}
+.more-tools>summary::after{content:"▾";margin-left:auto;color:var(--mut)}
+.more-tools[open]>summary::after{content:"▴"}
+.more-tools .ad-quick{padding:0 16px 16px}
+
+/* ---- V112: selectable charts (admin dashboard) + line charts. Uses theme variables so dark mode is always readable. ---- */
+.shc-svg{width:100%;height:auto;display:block;max-height:300px}
+.shc-grid{stroke:var(--border);stroke-width:1}
+.shc-ax{fill:var(--mut);font-size:.56rem}
+.shc-val{fill:var(--navy);font-size:.62rem;font-weight:700}
+.shc-empty{padding:28px 12px;text-align:center;color:var(--mut);font-size:.9rem}
+.ch-controls{display:flex;flex-wrap:wrap;gap:8px;padding:10px 16px 0}
+.seg{display:inline-flex;border:1px solid #c5d0e6;border-radius:999px;overflow:hidden;background:var(--card)}
+.seg button{border:0;background:transparent;color:var(--navy);font:600 .78rem/1 var(--font);padding:7px 11px;cursor:pointer;white-space:nowrap}
+.seg button+button{border-left:1px solid #c5d0e6}
+.seg button[aria-pressed=true]{background:var(--blue);color:#fff}
+.seg button:focus-visible{outline:2px solid #93c5fd;outline-offset:-2px}
+.ch-note{padding:6px 16px 0;font-size:.78rem;color:var(--mut)}
+html[data-bs-theme=dark] .seg{border-color:#3a4558}html[data-bs-theme=dark] .seg button+button{border-color:#3a4558}
+html[data-bs-theme=dark] .seg button{color:#dde3f0}html[data-bs-theme=dark] .seg button[aria-pressed=true]{background:#2f6fe0;color:#fff}
+/* SVG text/track colours follow the theme (hard-coded navy was unreadable in dark mode) */
+.pf-num{fill:var(--navy)}.pf-lbl{fill:var(--mut)}.pf-track{stroke:var(--border)}
+.ad-two{align-items:stretch}
+.ad-two>.ad-panel,.ad-two>.card,.ad-two>div>.ad-panel{height:100%;margin-bottom:0}
+
+/* =====================================================================================================================
+   V112 DARK MODE — complete pass. Everything readable: every v106 component that hard-codes a light background or dark text
+   gets a dark counterpart; links/eyebrows use a lighter blue (>=4.5:1); SVG text follows the theme; inline colours are mapped.
+   ===================================================================================================================== */
+html[data-bs-theme=dark]{color-scheme:dark;--link:#7db3ff}
+html[data-bs-theme=dark] body,html[data-bs-theme=dark] .ad{color:#dde3f0}
+/* links, eyebrows, small blue actions */
+html[data-bs-theme=dark] main a:not(.btn):not(.ad-kpi-link):not(.nav-item):not(.q-ico),html[data-bs-theme=dark] .eyebrow,html[data-bs-theme=dark] summary.hlp-t,
+html[data-bs-theme=dark] .qa-toggle-btn,html[data-bs-theme=dark] .ad-panel header a,html[data-bs-theme=dark] .arrow,html[data-bs-theme=dark] .panel-header a,
+html[data-bs-theme=dark] .sh-fab-reset{color:#7db3ff}
+html[data-bs-theme=dark] .ad-quick a{color:#dde3f0}
+html[data-bs-theme=dark] .qa-toggle-btn:hover{background:#1e2a44}
+/* KPI cards (lower panel), panels, tiles */
+html[data-bs-theme=dark] .ad-kpi-gender{background:#1b2433;color:#dde3f0}
+html[data-bs-theme=dark] .ad-kpi-gender b{color:#eef2fb}html[data-bs-theme=dark] .ad-kpi-gender small{color:#a9b5c6}
+html[data-bs-theme=dark] .ad-panel,html[data-bs-theme=dark] .settings-tile,html[data-bs-theme=dark] .kpi-mini,html[data-bs-theme=dark] .table-wrap,html[data-bs-theme=dark] .card{background:#151c28;border-color:#2c3646;color:#dde3f0}
+html[data-bs-theme=dark] .ad-panel header,html[data-bs-theme=dark] .panel-header{border-color:#2c3646}
+html[data-bs-theme=dark] .ad-panel header h2,html[data-bs-theme=dark] .panel-header h3,html[data-bs-theme=dark] .page-header h2,html[data-bs-theme=dark] .kpi-mini .value,html[data-bs-theme=dark] .ring-wrap .ring-pct{color:#cfe0ff}
+html[data-bs-theme=dark] .kpi-mini .label,html[data-bs-theme=dark] .page-header p,html[data-bs-theme=dark] .muted,html[data-bs-theme=dark] .ring-sub,html[data-bs-theme=dark] .chart-empty{color:#a9b5c6}
+html[data-bs-theme=dark] .settings-tile .st-ico{background:#1e2a44}html[data-bs-theme=dark] .settings-tile .st-ico.amber{background:#3a3217}html[data-bs-theme=dark] .settings-tile .st-ico.rose{background:#44202a}html[data-bs-theme=dark] .settings-tile .st-ico.purple{background:#33284f}html[data-bs-theme=dark] .settings-tile .st-ico.slate{background:#26303f}
+/* Quick Access tiles, activities, tips */
+html[data-bs-theme=dark] .ad-quick a{background:#1b2433;border-color:#2c3646}
+html[data-bs-theme=dark] .ad-quick a:hover{background:#243049;border-color:#4a6fb5;color:#fff}
+html[data-bs-theme=dark] .ad-quick a small{color:#a9b5c6}
+html[data-bs-theme=dark] .ad-acts li{border-color:#2c3646}html[data-bs-theme=dark] .ad-acts b{color:#e6ecf8}html[data-bs-theme=dark] .ad-acts small{color:#a9b5c6}
+html[data-bs-theme=dark] .a-green{background:#14391f}html[data-bs-theme=dark] .a-blue{background:#1b3a6b}html[data-bs-theme=dark] .a-purple{background:#33284f}html[data-bs-theme=dark] .a-orange{background:#4a2f12}
+html[data-bs-theme=dark] .ad-ann-item{border-color:#2c3646}html[data-bs-theme=dark] .ad-ann-item b{color:#e6ecf8}
+html[data-bs-theme=dark] .ad-tip{background:#3a3217;color:#fde68a;border-color:#5b4d1c}html[data-bs-theme=dark] .ad-tip b{color:#fff3b0}
+html[data-bs-theme=dark] .more-tools>summary{color:#cfe0ff}
+/* tables (v106 table.data) */
+html[data-bs-theme=dark] table.data thead th{background:#20304f;color:#e6ecf8}
+html[data-bs-theme=dark] table.data tbody td{color:#dde3f0;border-color:#2c3646}
+html[data-bs-theme=dark] table.data tbody tr:hover{background:#1b2433}
+html[data-bs-theme=dark] table.data td strong,html[data-bs-theme=dark] table.data td b{color:#f1f5fb}
+/* bars, tracks, grade rows */
+html[data-bs-theme=dark] .progress-bar,html[data-bs-theme=dark] .grade-bar{background:#2b3446}
+html[data-bs-theme=dark] .grade-row-top b{color:#e6ecf8}html[data-bs-theme=dark] .grade-row-top span{color:#a9b5c6}
+/* badges */
+html[data-bs-theme=dark] .badge{border:0}
+html[data-bs-theme=dark] .badge-blue{background:#1b3a6b;color:#bfdbfe}html[data-bs-theme=dark] .badge-green{background:#14391f;color:#86efac}
+html[data-bs-theme=dark] .badge-orange{background:#4a2f12;color:#fdba74}html[data-bs-theme=dark] .badge-red{background:#4c1d24;color:#fca5a5}
+html[data-bs-theme=dark] .badge-gray{background:#2a3446;color:#cbd5e1}html[data-bs-theme=dark] .badge-purple{background:#3b2a63;color:#e4d4ff}
+html[data-bs-theme=dark] .badge:not([class*=badge-]){background:#2a3446;color:#e6ecf8}
+/* form-ish + buttons */
+html[data-bs-theme=dark] .btn-outline{background:transparent;color:#dde3f0;border-color:#4a5568}
+html[data-bs-theme=dark] .avatar{background:#2f3f63;color:#fff}
+html[data-bs-theme=dark] .sidebar-brand .logo,html[data-bs-theme=dark] .sidebar .brand-mark.logo{background:#fff;color:#0a2a6b}
+html[data-bs-theme=dark] .notif-badge{color:#fff}
+/* status colours (classes + legacy inline colours) */
+html[data-bs-theme=dark] .t-ok,html[data-bs-theme=dark] [style*="#1a7f37"],html[data-bs-theme=dark] [style*="color:#059669"]{color:#4ade80!important}
+html[data-bs-theme=dark] .t-bad,html[data-bs-theme=dark] b[style*="e11d48"]{color:#fb7185!important}
+html[data-bs-theme=dark] .t-warn{color:#fdba74}
+html[data-bs-theme=dark] [style*="#7a2a20"],html[data-bs-theme=dark] .hlp-b{color:#fbd5c0!important}
+html[data-bs-theme=dark] .t-bad{color:#fb7185}
+.t-ok{color:#059669}.t-bad{color:#e11d48}.t-warn{color:#f97316}
+/* SVG text and lines drawn with fixed colours in templates -> follow the theme */
+html[data-bs-theme=dark] svg text[fill="#0a2a6b"],html[data-bs-theme=dark] svg text[fill="#0b2a6f"]{fill:#cfe0ff}
+html[data-bs-theme=dark] svg text[fill="#5b6b88"],html[data-bs-theme=dark] svg text[fill="#666"],html[data-bs-theme=dark] svg text[fill="#64748b"]{fill:#a9b5c6}
+html[data-bs-theme=dark] svg [stroke="#e5e7eb"],html[data-bs-theme=dark] svg [stroke="#f1f5f9"]{stroke:#33405a}
+html[data-bs-theme=dark] svg text.gp-pct{fill:#cfe0ff}html[data-bs-theme=dark] svg text.gp-lbl{fill:#a9b5c6}
+html[data-bs-theme=dark] .donut-legend,html[data-bs-theme=dark] .donut-legend span{color:#dde3f0}
+html[data-bs-theme=dark] .ring-wrap svg text{fill:#cfe0ff}
+html[data-bs-theme=dark] .chart-wrap{background:transparent}
+html[data-bs-theme=dark] details.hlp summary.hlp-t{color:#7db3ff}
+html[data-bs-theme=dark] :not(.btn)[style*="#b3261e"]{color:#fb7185!important}
+html[data-bs-theme=dark] .btn[style*="#b3261e"],html[data-bs-theme=dark] .btn[style*="background"]{color:#fff!important}
+html[data-bs-theme=dark] a.btn.btn-primary,html[data-bs-theme=dark] button.btn.btn-primary{color:#fff}
+html[data-bs-theme=dark] .badge[style*="background"]{color:#fff}
+html[data-bs-theme=dark] .badge[style*="c99a2e"]{color:#1a1200}
+html[data-bs-theme=dark] :not(.btn):not(.badge)[style*="color:#1d7a4c"]{color:#4ade80!important}
+/* selectors must never clip: wrap onto extra rows on narrow screens / large text */
+.seg{flex-wrap:wrap;max-width:100%}
+.seg button{flex:0 1 auto}
+@media(max-width:600px){
+ .seg{border:0;background:transparent;gap:6px;overflow:visible}
+ .seg button,.seg button+button{border:1px solid #c5d0e6;border-radius:999px;padding:8px 12px}
+ html[data-bs-theme=dark] .seg button,html[data-bs-theme=dark] .seg button+button{border-color:#3a4558}
+}
+/* extreme case: very narrow screens and/or very large text -> banner + KPI cards reflow instead of clipping */
+.ad-banner h1{overflow-wrap:anywhere;font-size:clamp(1.25rem,5.6vw,2rem)}
+.ad-banner p{overflow-wrap:anywhere}
+.ad-banner-clock{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+.ad-kpi *{min-width:0;overflow-wrap:anywhere}
+.ad-kpi-gender{flex-wrap:wrap}
+@media(max-width:420px){.ad-banner{flex-direction:column;align-items:flex-start;gap:12px}.ad-kpis{grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}}
+html[data-font-scale="150"] .ad-kpi-gender{grid-template-columns:1fr}
+
+/* ---- V112: shared form pieces used inside v106 pages (they previously relied on Bootstrap/legacy CSS) ---- */
+.identity-fields{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:0 0 14px}
+.identity-fields>[class*="col-"]{min-width:0;width:auto}
+@media(max-width:600px){.identity-fields{grid-template-columns:1fr}}
+.form-label{display:block;font-size:.8rem;font-weight:600;color:var(--mut);margin-bottom:6px}
+.form-select{display:block;width:100%;padding:10px 12px;border:1.5px solid #c5d0e6;border-radius:10px;font:inherit;font-size:.9rem;background:var(--card);color:var(--ink)}
+.invalid-feedback{display:none;color:#b3261e;font-size:.78rem;margin-top:4px}
+.is-invalid~.invalid-feedback,.was-validated :invalid~.invalid-feedback{display:block}
+.is-invalid{border-color:#b3261e!important}
+.text-danger{color:#e11d48}
+.form-text,.small{font-size:.8rem;color:var(--mut)}
+html[data-bs-theme=dark] .form-select{background:#1b2433;color:#dde3f0;border-color:#3a4558}
+html[data-bs-theme=dark] .invalid-feedback{color:#fca5a5}
+details.hlp>summary.hlp-t{cursor:pointer;color:var(--blue);font-weight:600;font-size:.85rem;padding:6px 0}
+details.hlp .hlp-b{margin:6px 0 0;color:var(--mut)}
+details.hlp code{background:#eef2fa;padding:1px 5px;border-radius:5px;font-size:.82em}
+html[data-bs-theme=dark] details.hlp code{background:#1e2a44;color:#dbe6fb}
+html[data-bs-theme=dark] .portal-tabs a.on{color:#7db3ff;border-bottom-color:#7db3ff}
+html[data-bs-theme=dark] :not(.btn)[style*="color:#1a6fe8"],html[data-bs-theme=dark] :not(.btn)[style*="color:var(--blue)"]{color:#7db3ff!important}
+html[data-bs-theme=dark] .portal-tabs a em{color:#fff}
+html[data-bs-theme=dark] .text-danger{color:#fb7185}
+
+/* ======================= V112 round 5: fixed header, gap-free panel rows, sliding announcements ======================= */
+/* 1) Fixed header: `overflow-x:hidden` on html/body silently disables position:sticky. `clip` hides sideways overflow WITHOUT that side effect. */
+html,body{overflow-x:clip}
+@supports not (overflow-x:clip){html,body{overflow-x:visible}}
+.topbar{position:sticky!important;top:0;z-index:55}
+.portal-shell>.topbar,.platform-shell .topbar{position:sticky!important;top:0}
+.portal-tabs{position:sticky;top:var(--topbar-h,58px);z-index:50}
+.page-header{scroll-margin-top:calc(var(--topbar-h,58px) + 8px)}
+[id]{scroll-margin-top:calc(var(--topbar-h,58px) + 12px)}
+
+/* 2) Panel rows never leave empty space: panels wrap and GROW to fill each row (flex), at any width / zoom / text size */
+.ad .ad-panels,.ad .ad-panels-2,.ad .ad-panels-bottom{display:flex!important;flex-wrap:wrap;gap:16px;grid-template-columns:none!important;align-items:stretch}
+.ad .ad-panels>*{flex:1 1 300px;min-width:0;margin-bottom:0}
+.ad .ad-panels-bottom>:nth-child(1){flex:2.2 1 340px}.ad .ad-panels-bottom>:nth-child(2){flex:1.25 1 260px}.ad .ad-panels-bottom>:nth-child(3){flex:1 1 220px}
+.ad .ad-panels>.ad-panel{height:auto}
+.ad .ad-two{display:flex!important;flex-wrap:wrap;gap:16px;align-items:stretch}
+.ad .ad-two>*{flex:1 1 320px;min-width:0}
+.ad .ad-panels{margin-bottom:16px}
+/* KPI cards: always whole rows (6 -> 3x2 -> 2x3), never an orphan */
+@media(max-width:1000px){.ad .ad-kpis{grid-template-columns:repeat(3,minmax(0,1fr))!important}}
+@media(max-width:620px){.ad .ad-kpis{grid-template-columns:repeat(2,minmax(0,1fr))!important}}
+html[data-font-scale="130"] .ad .ad-kpis{grid-template-columns:repeat(3,minmax(0,1fr))!important}
+html[data-font-scale="150"] .ad .ad-kpis{grid-template-columns:repeat(2,minmax(0,1fr))!important}
+.kpi-row{grid-template-columns:repeat(4,minmax(0,1fr))}
+@media(max-width:900px){.kpi-row{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:380px){.kpi-row{grid-template-columns:1fr}}
+
+/* 3) Announcements: a sliding strip at the top of every dashboard (one slide at a time; slides in; rotates when there are several) */
+.ann-wrap{position:relative;overflow:hidden;border-radius:14px;margin:0 0 14px;box-shadow:var(--shadow);animation:annIn .55s cubic-bezier(.2,.8,.2,1) both}
+.ann-track{display:flex;transition:transform .6s cubic-bezier(.65,.05,.25,1);will-change:transform}
+.ann{flex:0 0 100%;box-sizing:border-box;display:flex;align-items:center;gap:12px;padding:12px 16px;background:#e8f0fe;color:#0a2a6b;border-left:5px solid #1a6fe8;min-width:0}
+.ann-success{background:#e6f9ec;color:#0b5a2c;border-left-color:#27c25a}
+.ann-warning{background:#fff4d6;color:#7a4b00;border-left-color:#ffae1a}
+.ann-danger{background:#fde8ec;color:#8a1230;border-left-color:#e11d48}
+.ann-flag{font-size:1.25rem;flex:none}
+.ann-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.ann-body b{font-size:.95rem}.ann-body span{font-size:.88rem;overflow-wrap:anywhere}
+.ann-pri{font-size:.68rem;font-weight:800;text-transform:uppercase;letter-spacing:.04em;background:rgba(0,0,0,.12);padding:2px 7px;border-radius:999px;margin-left:6px}
+.ann form{margin:0;flex:none}.ann-x{border:0;background:rgba(0,0,0,.08);color:inherit;width:30px;height:30px;border-radius:50%;font-size:1.2rem;line-height:1;cursor:pointer}
+.ann-dots{position:absolute;right:12px;bottom:6px;display:flex;gap:6px}
+.ann-dots button{width:8px;height:8px;padding:0;border:0;border-radius:50%;background:rgba(10,42,107,.3);cursor:pointer}
+.ann-dots button[aria-current=true]{background:#0a2a6b;width:18px;border-radius:8px}
+@keyframes annIn{from{transform:translateX(60px);opacity:0}to{transform:none;opacity:1}}
+@media(prefers-reduced-motion:reduce){.ann-wrap{animation:none}.ann-track{transition:none}}
+html[data-bs-theme=dark] .ann{background:#16264a;color:#dbe6fb}
+html[data-bs-theme=dark] .ann-success{background:#10321d;color:#bbf7d0}
+html[data-bs-theme=dark] .ann-warning{background:#3a3217;color:#fde68a}
+html[data-bs-theme=dark] .ann-danger{background:#43161f;color:#fecaca}
+html[data-bs-theme=dark] .ann-dots button{background:rgba(255,255,255,.35)}html[data-bs-theme=dark] .ann-dots button[aria-current=true]{background:#fff}
+/* Announcements panel (dashboard card) */
+.ann-list{list-style:none;margin:0;padding:6px 0}
+.ann-list li{display:flex;gap:10px;padding:10px 16px;border-top:1px solid var(--border)}.ann-list li:first-child{border-top:0}
+.ann-list .ann-ico{font-size:1.15rem;flex:none}.ann-list b{display:block;font-size:.92rem;color:var(--navy)}.ann-list span{font-size:.82rem;color:var(--mut);overflow-wrap:anywhere}
+/* teacher: My roles + AI Assistant row */
+.roles-row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 16px;margin-bottom:16px}
+.roles-chips{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.roles-chips b{font-size:.95rem;color:var(--navy)}
+html[data-bs-theme=dark] .roles-chips b{color:#cfe0ff}
+/* collapsible add-forms */
+[data-collapsible][hidden]{display:none!important}
+.form-expanding{animation:formIn .28s ease both}
+@keyframes formIn{from{opacity:0;transform:translateY(-8px)}to{opacity:1;transform:none}}
+@media(prefers-reduced-motion:reduce){.form-expanding{animation:none}}
+.form-close{margin-left:auto}
+/* phone: .main/.content must not become scroll containers (that disables the fixed header) */
+.main,.app-main,.content,main.content{overflow:visible!important;overflow-x:clip!important}
+@supports not (overflow-x:clip){.main,.app-main,.content,main.content{overflow-x:visible!important}}
+
+/* header must always fit the screen: the search box and school name shrink, the action buttons never get pushed off-screen */
+.topbar{flex-wrap:nowrap}
+.topbar>*{min-width:0}
+.topbar-search{flex:1 1 40px;min-width:0}
+.topbar-search input,.topbar-search input[type=search]{min-width:0;width:100%}
+.topbar-school{flex:0 1 auto;min-width:0}
+.topbar-school h1,.topbar-school p{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.topbar-actions,.topbar .top-actions{flex:none}
+@media(max-width:480px){.topbar{gap:8px;padding-left:10px;padding-right:10px}.role-chip{font-size:.68rem;padding:4px 8px;white-space:nowrap}.topbar-search{flex-basis:0}}
+@media(max-width:380px){.topbar-search{display:none}.topbar-school{flex:1 1 auto}}
+@media(max-width:700px){html[data-font-scale="130"] .topbar-search,html[data-font-scale="150"] .topbar-search{display:none}html[data-font-scale="130"] .topbar-school,html[data-font-scale="150"] .topbar-school{flex:1 1 auto}}
+.topbar .top-search,.topbar .topbar-search{flex:1 1 40px!important;min-width:0!important;max-width:320px}
+.topbar-school.top-school{flex:1 1 auto;min-width:0}
+@media(max-width:520px){.topbar .top-search,.topbar .topbar-search{display:none!important}}
+/* big text / narrow panels: headers wrap instead of overflowing; long texts break */
+.ad-panel>header,.card .panel-header,.panel-header{flex-wrap:wrap;gap:4px 10px}
+.ad-panel>header h2,.panel-header h3{min-width:0;overflow-wrap:anywhere}
+.ad-ann-item,.ad-ann-item *,.ad-tip,.ad-tip *,.ann-list *{overflow-wrap:anywhere;min-width:0}
+p.badge,.badge{max-width:100%}
+p.badge{white-space:normal}
