@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Parent Profile{% endblock %}
+{% block content %}
+<h1>Parent / Guardian Profile</h1>
+<p><a href="{{ url_for('student_profile', student_id=student.id) }}">&larr; Back to {{ student_full_name(student) }}'s Profile</a></p>
+
+<div class="card" style="max-width:640px;">
+    <h3>Contact Information</h3>
+    <p><b>Full Name:</b> {{ student.parent_name or '—' }}</p>
+    <p><b>Relationship:</b> {{ student.parent_relationship or '—' }}</p>
+    <p><b>Phone:</b> {{ student.parent_phone or '—' }}</p>
+    <p><b>Email:</b> {{ student.parent_email or '—' }}</p>
+    <p><b>Address:</b> {{ student.parent_address or '—' }}</p>
+    <details class="hlp"><summary class="hlp-t">How this works</summary>
+    <p class="muted hlp-b" style="font-size:0.8rem; margin-top:0.75rem;">
+        This profile is assembled from the parent/guardian contact fields on each student's record —
+        there isn't a separate parent login yet. To update this information, edit any of the children below.
+    </p></details>
+</div>
+
+<div class="card" style="max-width:640px;">
+    <h3>Linked Children ({{ siblings|length }})</h3>
+    {% if siblings %}
+    <div class="table-responsive"><table class="table table-hover align-middle">
+        <tr><th>Name</th><th>Class</th><th>Status</th><th></th></tr>
+        {% for s in siblings %}
+        <tr>
+            <td>{{ student_full_name(s) }}</td>
+            <td>{{ s.class_name }}</td>
+            <td>{{ s.status or 'Active' }}</td>
+            <td><a class="btn btn-primary btn-sm" href="{{ url_for('student_profile', student_id=s.id) }}">View Profile</a></td>
+        </tr>
+        {% endfor %}
+    </table></div>
+    {% else %}
+    <p>No linked children found.</p>
+    {% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,67 @@
+{% extends "base.html" %}{% block title %}Result Display Settings{% endblock %}{% block content %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/result-sheet.css') }}">
+<style>.rds-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:4px 18px}.rds-grid label.sw{display:flex;gap:.5rem;align-items:center;font-weight:500;padding:.35rem 0}
+.rds-tpl{display:block;border:2px solid #ddd;border-radius:10px;padding:.6rem .8rem;margin:.4rem 0}.rds-tpl input:checked+span b{color:var(--accent,#1f6feb)}.rds-prev{overflow:auto;background:#e9ecef;padding:10px;border-radius:10px}.rds-prev .rs-sheet{transform-origin:top left;box-shadow:0 2px 10px rgba(0,0,0,.25)}
+.rds-err{color:#b3261e;font-weight:600}.rds-live-col{position:sticky;top:78px}.rds-live-col .rds-prev{max-height:calc(100vh - 190px)}.rds-sticky{position:sticky;bottom:0;background:var(--surface,#fff);padding:.6rem;border-top:1px solid #ddd;z-index:5}</style>
+<div class="page-heading"><div><div class="eyebrow">SCHOOL SETUP</div><h1>Result Display Settings</h1>
+<p>The one place that controls what appears on every result sheet. These settings apply to the preview, printed results and PDFs.</p></div></div>
+{% if errors %}<div class="card" style="border:1px solid #b3261e"><b>Nothing was saved.</b> {{ errors._form or 'Please correct the highlighted items.' }}</div>{% endif %}
+<div class="row g-4 rds-layout"><div class="col-xl-7 rds-settings-col">
+<form method="POST" id="rdsForm"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+{% for title, keys in sections %}<div class="card"><h3>{{ title }}</h3><div class="rds-grid">
+{% for k in keys %}<label class="sw"><input type="checkbox" name="{{ k }}" value="1" {{ 'checked' if cfg[k] in (1, '1', True) }} class="form-check-input"> {{ labels[k] }} <small class="muted" data-rds-state="{{ k }}">{{ 'ON' if cfg[k] in (1,'1',True) else 'OFF' }}</small></label>{% endfor %}</div>
+{% if title == 'Student details' %}<details class="hlp"><summary class="hlp-t">How "Next Term Resumes" works</summary><p class="muted hlp-b">Student name is always shown. "Next Term Resumes" shows the resumption date already set for the <b>following</b> term under Sessions &amp; Terms — First Term's sheet shows Second Term's date, and so on — never a date typed on this page, and never guessed if that term has no date set yet.</p></details>{% endif %}
+{% if title == 'Identity & header' %}<details class="hlp"><summary class="hlp-t">How Passport &amp; Logo defaults work</summary><p class="muted hlp-b">Passport: ON with no photo leaves the box blank (no avatar). Logo: your uploaded school logo only, blank if none.</p></details>{% endif %}</div>{% endfor %}
+<div class="card" id="sheetStyle"><h3>Result sheet design</h3><p class="muted"><b>Published results are locked:</b> a result keeps the design and settings it was published with, so changes made here only affect results that are not published yet. Choose how every result sheet for your school looks. All six designs show exactly what is switched on below (same fields, colours, signatures, logo and passport) and print / download the same way. Save to apply.</p>
+<div class="sty-grid">{% for key, label, desc, pv in style_previews %}<label class="sty-card {{ 'sel' if cfg.template == key }}"><input type="radio" name="template" value="{{ key }}" {{ 'checked' if cfg.template == key }} class="form-check-input"><span class="sty-name"><b>{{ label }}</b><small>{{ desc }}</small></span><span class="sty-prev" aria-hidden="true"><span class="sty-in">{% with rs=pv.rs, term=pv.term, student=pv.student, class_row=pv.class_row, subjects=pv.subjects, total=pv.total, average=pv.average, position=pv.position, position_text=pv.position_text, class_size=pv.class_size, subjects_written=pv.subjects_written, show_ca3=pv.show_ca3, info=pv.info, domain_groups=pv.domain_groups, promotion_status=pv.promotion_status, overall_grade=pv.overall_grade, overall_remark=pv.overall_remark, total_obtainable=pv.total_obtainable, max_each=pv.max_each, cumulative=pv.cumulative, cum_summary=pv.cum_summary, teacher_name=pv.teacher_name, principal_name=pv.principal_name, student_full_name=pv.student_full_name %}{% include "_result_sheet.html" %}{% endwith %}</span></span></label>{% endfor %}</div></div>
+<style>.sty-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}.sty-card{display:flex;flex-direction:column;gap:6px;border:2px solid #d5dbe5;border-radius:12px;padding:.6rem;cursor:pointer;background:#fff}.sty-card.sel,.sty-card:has(input:checked){border-color:#1f6feb;box-shadow:0 0 0 3px #cfe1ff}.sty-card input{position:absolute;opacity:0}.sty-name b{display:block}.sty-name small{display:block;color:#5b6b80;line-height:1.25;margin-top:2px}.sty-prev{display:block;height:300px;overflow:hidden;border-radius:8px;background:#e9ecef;position:relative}.sty-in{display:block;width:794px;transform:scale(.27);transform-origin:top left;pointer-events:none}.sty-in .rs-sheet{margin:0;width:794px;max-width:none;box-shadow:none}</style>
+<div class="card"><h3>Branding &amp; layout</h3><div class="form-grid">
+<label>Result title<input name="title" maxlength="80" value="{{ cfg.title or '' }}" placeholder="Terminal Report Sheet" class="form-control"></label>
+<label>Footer text<input name="footer_text" maxlength="300" value="{{ cfg.footer_text or '' }}" class="form-control"></label>
+<label>Watermark text<input name="watermark_text" maxlength="40" value="{{ cfg.watermark_text or '' }}" placeholder="Defaults to the school name" class="form-control"></label>
+<label>Accent colour <small class="muted">(headings, borders, key figures — also used by the PDF)</small><input type="color" name="accent_color" id="rsAccentInput" value="{{ cfg.accent_color or '#0b2a6f' }}" class="form-control form-control-color"></label>
+<label>Second colour <small class="muted">(tints and highlights)</small><input type="color" name="secondary_color" id="rsSecondInput" value="{{ cfg.secondary_color or '#29a9e0' }}" class="form-control form-control-color"></label>
+<label>Logo position<select name="header_layout" class="form-select">{% for v,l in header_layouts %}<option value="{{ v }}" {{ 'selected' if cfg.header_layout == v }}>{{ l }}</option>{% endfor %}</select></label>
+<label>Header text alignment<select name="text_align" class="form-select">{% for v,l in text_aligns %}<option value="{{ v }}" {{ 'selected' if cfg.text_align == v }}>{{ l }}</option>{% endfor %}</select></label>
+<label>Signature placement<select name="signature_layout" class="form-select">{% for v,l in signature_layouts %}<option value="{{ v }}" {{ 'selected' if cfg.signature_layout == v }}>{{ l }}</option>{% endfor %}</select></label>
+<label>PDF / report font<select name="pdf_font" class="form-select">{% for f in pdf_fonts %}<option {{ 'selected' if school.pdf_font == f }}>{{ f }}</option>{% endfor %}</select></label>
+<label>Page orientation<select name="page_orientation" class="form-select">{% for v,l in page_orientations %}<option value="{{ v }}" {{ 'selected' if cfg.page_orientation == v }}>{{ l }}</option>{% endfor %}</select></label>
+<label>Paper size<select name="paper_size" id="rdsPaperSize" class="form-select">{% for v,l in paper_sizes %}<option value="{{ v }}" {{ 'selected' if cfg.paper_size == v }}>{{ l }}</option>{% endfor %}</select></label>
+<label>Print / PDF font size<select name="font_scale" class="form-select">{% for v,l in font_scales %}<option value="{{ v }}" {{ 'selected' if cfg.font_scale == v }}>{{ l }}</option>{% endfor %}</select></label>
+<div id="rdsCustomMm" style="{{ '' if cfg.paper_size == 'Custom' else 'display:none' }}"><label>Custom width (mm, portrait)<input type="number" step="0.1" min="{{ custom_mm_min }}" max="{{ custom_mm_max }}" name="custom_width_mm" value="{{ cfg.custom_width_mm or '' }}" class="form-control"></label>
+<label>Custom height (mm, portrait)<input type="number" step="0.1" min="{{ custom_mm_min }}" max="{{ custom_mm_max }}" name="custom_height_mm" value="{{ cfg.custom_height_mm or '' }}" class="form-control"></label></div>
+</div>
+<script>(function(){var sel=document.getElementById('rdsPaperSize'),box=document.getElementById('rdsCustomMm');if(sel&&box){sel.addEventListener('change',function(){box.style.display=sel.value==='Custom'?'':'none';});}})();</script>
+<details class="hlp"><summary class="hlp-t">How orientation, paper size, font size &amp; Fit to Page work</summary><p class="muted hlp-b">Orientation, paper size and font size apply to the individual result sheet and the cumulative/annual result (preview, print and PDF) — the broadsheet always prints A4 landscape regardless of this setting. "Custom" paper size takes the width/height typed below (enter them however you like; the narrower figure is always treated as the portrait width). "Fit to Page", below, shrinks an overflowing sheet to stay on one page — turn it off to let a long sheet flow onto a second page at full size instead.</p></details>
+{% for k in ('title','accent_color','secondary_color','header_layout','text_align','signature_layout','pdf_font','page_orientation','font_scale','paper_size') %}{% if errors[k] %}<div class="rds-err">{{ errors[k] }}</div>{% endif %}{% endfor %}</div>
+<div class="card"><h3>Comments</h3><label class="sw" style="display:flex;gap:.5rem"><input type="checkbox" name="auto_teacher_comment" value="1" {{ 'checked' if school.auto_teacher_comment }} class="form-check-input"> Suggest a Class Teacher's comment when none has been written</label>
+<label class="sw" style="display:flex;gap:.5rem"><input type="checkbox" name="auto_principal_comment" value="1" {{ 'checked' if school.auto_principal_comment }} class="form-check-input"> Suggest a Principal's comment when none has been written</label>
+<details class="hlp"><summary class="hlp-t">How comment suggestions work</summary><p class="muted hlp-b">When on, a comment is generated from the student's grade/average instead of what's typed on the result — handy when scores come in by CSV upload and no one types a comment by hand. A saved comment is never replaced by a suggestion. Teacher and Principal comments are separate fields with separate permissions.</p></details></div>
+<div class="card"><h3>Cumulative / Annual Result</h3>
+<label class="sw" style="display:flex;gap:.5rem;align-items:center"><input type="checkbox" name="cumulative_enabled" value="1" {{ 'checked' if school.cumulative_enabled }} class="form-check-input"> Enable the Cumulative / Annual Result for classes and students <small class="muted">{{ 'ON' if school.cumulative_enabled else 'OFF' }}</small></label>
+<details class="hlp"><summary class="hlp-t">How the Cumulative / Annual Result works</summary><p class="muted hlp-b">When ON, the annual result (all terms of the session) becomes available beside the termly result. Existing calculations are unchanged; it follows the same publication rules as termly results.</p></details></div>
+<div class="card"><h3>Term resumption dates</h3><details class="hlp"><summary class="hlp-t">How "Next Term Resumes" picks a date</summary><p class="muted hlp-b">Each term's own resumption date is set under <a href="{{ url_for('admin_terms') }}">Sessions &amp; Terms</a> (the academic calendar), against the term it belongs to. "Next Term Resumes" on a result sheet shows the <b>following</b> term's date from this list — nothing is invented if it isn't set yet.</p></details>
+<ul style="margin:.3rem 0 0 1.1rem">{% for t in terms %}<li>{{ t.session_name }} — {{ t.name }}: <b>{{ resumption_dates[t.id] or 'not set' }}</b></li>{% endfor %}</ul></div>
+<div class="rds-sticky"><button class="btn btn-gold" id="rdsSave">Save Result Display Settings</button></div></form>
+</div>
+<div class="col-xl-5"><div class="rds-live-col">{% if preview %}<div class="card" id="preview"><div id="rdsLive" data-url="{{ url_for('result_display_settings_preview') }}" data-form="rdsForm" data-csrf="{{ csrf_token() }}" data-paper='{{ paper_dims|tojson }}'><h3>Live preview <small class="muted">(sample data)</small></h3><div class="rds-prev" id="rdsPrev"><div id="rdsPrevInner">{% with pv=preview %}{% include "partials/result_preview_fragment.html" %}{% endwith %}</div></div></div></div>{% endif %}</div></div></div>
+<script>document.getElementById('rdsForm').addEventListener('submit',function(){var b=document.getElementById('rdsSave');b.disabled=true;b.textContent='Saving…';});</script>
+<script>
+/* V103: changing the Accent / Second colour here is applied at once to the live preview and to every design thumbnail
+   (and saved colours apply to every result sheet, print and PDF). */
+(function(){
+  function apply(){
+    var a=document.getElementById('rsAccentInput'), b=document.getElementById('rsSecondInput');
+    document.querySelectorAll('.rs-sheet').forEach(function(el){
+      if(a) el.style.setProperty('--rs-accent', a.value);
+      if(b) el.style.setProperty('--rs-second', b.value);
+    });
+  }
+  ['rsAccentInput','rsSecondInput'].forEach(function(id){
+    var el=document.getElementById(id); if(!el) return;
+    el.addEventListener('input',apply); el.addEventListener('change',apply);
+  });
+})();
+</script>
+{% endblock %}
+{% block extra_scripts %}{% include "partials/react_cdn.html" %}<script src="{{ url_for('static', filename='js/react-ui/result-preview.js') }}"></script>{% endblock %}

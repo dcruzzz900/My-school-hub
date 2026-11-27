@@ -1,0 +1,72 @@
+{% extends "base.html" %}{% set v106_page = true %}{% from "partials/v106_banner.html" import v106_banner %}{% from "partials/ann_panel.html" import ann_panel with context %}{% block title %}Student Dashboard{% endblock %}{% block content %}
+{% set _latest = performance.trend|last if performance.trend else none %}
+<div class="ad" style="max-width:900px;margin:0 auto">
+  {{ v106_banner('student', student.first_name or student_full_name(student), class_row.name ~ ' · ' ~ student.admission_no ~ ((' · ' ~ sd.term.name) if sd.term else '')) }}
+  <div style="display:flex;justify-content:flex-end;margin:-4px 0 12px"><a class="btn btn-primary" href="{{ url_for('student_ai_tutor') }}">✦ Ask AI Tutor</a></div>
+
+  <div class="kpi-row">
+    <div class="kpi-mini"><div class="label">Average</div><div class="value">{{ (sd.avg ~ '%') if sd.avg is not none else '—' }}</div></div>
+    <div class="kpi-mini"><div class="label">Position</div><div class="value">{{ sd.position if sd.position and sd.position != '-' else '—' }}</div></div>
+    <div class="kpi-mini"><div class="label">Attendance</div><div class="value">{{ (attendance.rate ~ '%') if attendance.total else '—' }}</div></div>
+    <div class="kpi-mini"><div class="label">Subjects</div><div class="value">{{ _latest.subjects|length if _latest else '—' }}</div></div>
+  </div>
+
+  <!-- My Subject Scores (latest published term) -->
+  <div class="card" style="margin-bottom:16px" id="subject-scores">
+    <div class="panel-header"><h3><span class="ni">📊</span> My Subject Scores</h3></div>
+    {% if _latest and _latest.subjects %}<div class="chart-wrap" data-sh-bars='{{ {"labels": _latest.subjects|map(attribute="subject")|list, "values": _latest.subjects|map(attribute="total")|list, "label": "Subject scores, " ~ _latest.term.name, "empty": "No subject scores yet.", "scoreColors": true, "max": 100}|tojson }}'></div>
+    {% else %}<p style="padding:16px;color:var(--mut);font-size:.9rem">Nothing to show yet — this appears once your school publishes a term's results.</p>{% endif %}
+  </div>
+
+  <!-- Academic performance trend: me vs class average -->
+  <div class="card" style="margin-bottom:16px" id="academic-trend">
+    <div class="panel-header"><h3><span class="ni">📈</span> Academic Performance</h3><span style="font-size:0.8rem;color:var(--mut)">Your average by published term <span style="color:#1a6fe8">●</span> vs class average <span style="color:#94a3b8">- -</span></span></div>
+    {% if performance.trend %}<div class="chart-wrap" data-sh-line='{{ {"labels": performance.trend|map(attribute="term")|map(attribute="name")|list, "values": performance.trend|map(attribute="average")|list, "second": {"values": performance.trend|map(attribute="class_average")|list, "color": "#94a3b8"}, "max": 100, "suffix": "%", "label": "Your average versus the class average by term", "empty": "No published terms yet."}|tojson }}'></div>
+    {% if performance.improving or performance.needs_attention %}<div class="grid-2" style="padding:0 16px 16px">
+      <div><h4 style="margin:0 0 6px;font-size:.9rem">Improving subjects</h4>{% if performance.improving %}<ul style="margin:0;padding-left:18px;font-size:.9rem">{% for s in performance.improving %}<li>{{ s.subject }}: {{ s.previous }}% → {{ s.latest }}% (+{{ s.delta }})</li>{% endfor %}</ul>{% else %}<p class="muted" style="font-size:.8rem">None yet.</p>{% endif %}</div>
+      <div><h4 style="margin:0 0 6px;font-size:.9rem">Subjects needing attention</h4>{% if performance.needs_attention %}<ul style="margin:0;padding-left:18px;font-size:.9rem">{% for s in performance.needs_attention %}<li>{{ s.subject }}: {{ s.previous }}% → {{ s.latest }}% ({{ s.delta }})</li>{% endfor %}</ul>{% else %}<p class="muted" style="font-size:.8rem">None flagged.</p>{% endif %}</div>
+    </div>{% endif %}
+    {% else %}<p style="padding:16px;color:var(--mut);font-size:.9rem">Nothing to show yet — this appears once your school publishes a term's results.</p>{% endif %}
+  </div>
+
+  <!-- Attendance: directly under Academic Performance -->
+  <article class="ad-panel" id="attendance" style="margin-bottom:16px">
+    <header><h2><span class="ni">📅</span> Attendance</h2><span style="font-size:.78rem;color:var(--mut)">Across every recorded day</span></header>
+    {% if attendance.total %}<div class="kpi-row" style="padding:12px 16px 0;margin:0">
+      <div class="kpi-mini"><div class="label">Present</div><div class="value">{{ attendance.counts.present }}</div></div>
+      <div class="kpi-mini"><div class="label">Late</div><div class="value">{{ attendance.counts.late }}</div></div>
+      <div class="kpi-mini"><div class="label">Absent</div><div class="value">{{ attendance.counts.absent }}</div></div>
+    </div>
+    {% if attendance_trend %}<div class="ch-note">Last week</div><div class="chart-wrap" data-sh-line='{{ {"labels": attendance_trend|map(attribute="label")|list, "values": attendance_trend|map(attribute="rate")|list, "max": 100, "suffix": "%", "label": "Your attendance last week", "empty": "No attendance recorded last week."}|tojson }}'></div>{% endif %}
+    {% else %}<p style="padding:16px;color:var(--mut);font-size:.9rem">No attendance recorded yet.</p>{% endif %}
+  </article>
+
+  {% set qa = quick_actions() %}{% if qa.actions %}
+  <article class="ad-panel" id="quick-access" style="margin-bottom:16px">
+    <header><h2><span class="ni">⚡</span> Quick Access</h2><span style="font-size:.8rem;color:var(--mut)">{{ qa.actions|length }} shortcuts</span></header>
+    <div class="ad-quick" data-qa-count="{{ qa.actions|length }}" style="grid-template-columns:repeat(auto-fill,minmax(150px,1fr))!important">
+      {% for a in qa.actions %}<a href="{{ a.url }}" title="{{ a.hint or a.label }}"><span class="q-ico">{{ a.icon }}</span>{{ a.label }}{% if a.badge %} <em class="notif-badge">{{ a.badge }}</em>{% endif %}{% if a.state_label %}<small style="display:block;color:var(--mut);font-weight:500">{{ a.state_label }}</small>{% endif %}</a>{% endfor %}
+    </div>
+  </article>{% endif %}
+
+  <!-- Published results (only what the school has officially published) -->
+  <div class="card table-wrap" style="margin-bottom:16px" id="results">
+    <div class="panel-header"><h3><span class="ni">📄</span> Published Results</h3><span style="font-size:0.8rem;color:var(--mut)">Only results officially published by your school appear here.</span></div>
+    {% if published_terms %}<table class="data"><thead><tr><th>Session</th><th>Term</th><th>Action</th></tr></thead><tbody>
+      {% for t in published_terms %}<tr><td>{{ t.session_name }}</td><td>{{ t.name }}</td><td><a class="btn btn-primary btn-sm" href="{{ url_for('student_result', term_id=t.id) }}">View Result</a></td></tr>{% endfor %}
+    </tbody></table>{% else %}<p style="padding:16px;color:var(--mut)">No results have been published yet.</p>{% endif %}
+  </div>
+
+  <!-- Recent Activities + Announcements -->
+  <section class="ad-panels ad-panels-2" style="margin-bottom:16px">
+    <article class="ad-panel">
+      <header><h2><span class="ni">🕒</span> Recent Activities</h2><span style="font-size:.78rem;color:var(--mut)">Results, attendance, class updates</span></header>
+      {% if activities %}<ul class="ad-acts">{% for a in activities %}<li><span class="a-ico a-blue">📄</span><div><b>{{ a.description }}</b><small>{{ a.ts }}</small></div></li>{% endfor %}</ul>
+      {% else %}<p style="padding:16px;color:var(--mut);font-size:.9rem">Nothing recorded yet.</p>{% endif %}
+    </article>
+    {{ ann_panel(url_for("student_notifications")) }}
+  </section>
+
+</div>
+{% endblock %}
+{% block extra_scripts %}<script src="{{ url_for('static', filename='js/sh-charts.js') }}"></script>{% endblock %}

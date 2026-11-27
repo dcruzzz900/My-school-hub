@@ -1,0 +1,146 @@
+{% extends "base.html" %}{% set v106_page = true %}{% from "partials/gender_panel.html" import gender_panel %}{% from "partials/top_students.html" import top_students_table %}{% from "partials/v106_banner.html" import v106_banner %}{% from "partials/ann_panel.html" import ann_panel with context %}{% block title %}Teacher Dashboard{% endblock %}{% block content %}
+{% set _r = my_roles or [] %}{% set _kind = 'accountant' if 'Bursar / Accountant' in _r else ('registrar' if 'Registrar / Admissions Officer' in _r else ('staff' if (_r and 'Teacher' not in _r) else 'teacher')) %}
+{% set pf = tx.pass_fail %}{% set pf_total = pf.passed + pf.failed + pf.not_assessed %}
+<div class="ad ad-teacher">
+  {% set _nm %}{% set _p = (session.get('name') or '').split() %}{% if _p and _p|length > 1 and _p[0].rstrip('.')|lower in ['mr','mrs','ms','miss','dr','prof','engr','chief','sir','madam','pastor','rev'] %}{{ _p[0] }} {{ _p[-1] }}{% else %}{{ _p[0] if _p else 'Teacher' }}{% endif %}{% endset %}
+  {% if _kind == 'teacher' %}{{ v106_banner('teacher', _nm|trim, (position_label ~ ' · ' if position_label else '') ~ ((term.session_name ~ ' · ' ~ term.name ~ ' — ') if term else '') ~ 'your teaching overview.') }}{% else %}{{ v106_banner(_kind) }}{% endif %}
+  <div id="dashFilters" data-config='{{ filter_cfg|tojson }}'></div>
+  {% if my_roles %}<div class="roles-row card"><div class="roles-chips"><b>My roles:</b>{% for r in my_roles %}<span class="badge badge-blue">{{ r }}</span>{% endfor %}</div><a class="btn btn-primary btn-sm" href="{{ url_for('ai_command_center') }}">✦ AI Assistant</a></div>{% endif %}
+
+  <div class="kpi-row">
+    <div class="kpi-mini"><div class="label">Subject Assignments</div><div class="value">{{ assignments|length }}</div></div>
+    <div class="kpi-mini"><div class="label">Classes</div><div class="value">{{ result_classes|length }}</div></div>
+    <div class="kpi-mini"><div class="label">Students</div><div class="value">{{ '{:,}'.format(tx.students) }}</div></div>
+    <div class="kpi-mini"><div class="label">Scores Pending</div><div class="value" style="color:#d97706">{{ '{:,}'.format(tx.scores_pending) }}</div></div>
+  </div>
+
+  <!-- Quick Access: exactly 7 tiles -->
+  <article class="ad-panel" style="margin-bottom:16px" id="quick-access" aria-label="Quick Access">
+    <header><h2><span class="ni">⚡</span> Quick Access</h2></header>
+    <div class="ad-quick qa7" data-qa-count="{{ tx.tiles|length }}">
+      {% for t in tx.tiles %}<a href="{{ t.url }}"><span class="q-ico">{{ t.icon }}</span>{{ t.label }}{% if t.badge %} <em class="notif-badge">{{ t.badge }}</em>{% endif %}{% if t.state %}<small style="display:block;color:var(--mut);font-weight:500">{{ t.state }}</small>{% endif %}</a>{% endfor %}
+    </div>
+  </article>
+
+  <!-- Class Performance -->
+  <div class="card" style="margin-bottom:16px">
+    <div class="panel-header"><h3><span class="ni">📊</span> Class Performance</h3><span style="font-size:0.8rem;color:var(--mut)">Avg score &amp; pass rate · {{ term.name if term else 'current term' }}</span></div>
+    {% if tx.class_bars %}<div class="chart-wrap">
+      <svg viewBox="0 0 420 200" role="img" aria-label="Class performance">
+        {% for t in [(20,100),(55,75),(90,50),(125,25),(160,0)] %}<line x1="50" x2="400" y1="{{ t[0] }}" y2="{{ t[0] }}" stroke="#e5e7eb"/><text x="46" y="{{ t[0] + 4 }}" text-anchor="end" font-size="9" fill="#666">{{ t[1] }}</text>{% endfor %}
+        {% for b in tx.class_bars %}<rect x="{{ b.x }}" y="{{ b.y }}" width="44" height="{{ b.h }}" rx="4" fill="{{ b.fill }}"><title>{{ b.label }}: {{ b.v }}%</title></rect>
+        <text x="{{ b.cx }}" y="{{ b.y - 4 }}" text-anchor="middle" font-size="11" font-weight="700" fill="#0a2a6b">{{ b.v }}%</text>
+        <text x="{{ b.cx }}" y="178" text-anchor="middle" font-size="10" fill="#5b6b88">{{ b.label }}</text>{% endfor %}
+      </svg></div>{% else %}<p style="padding:16px;color:var(--mut);font-size:.85rem">No classes or scores to chart yet.</p>{% endif %}
+  </div>
+
+  <div class="ad-two">
+    <div data-slot="gender">{% if gender_stats and (gender_stats.boys or gender_stats.girls) %}{{ gender_panel(gender_stats, 'Your classes') }}{% else %}<article class="ad-panel"><header><h2><span class="ni">⚥</span> Gender Distribution</h2></header><p style="padding:16px;color:var(--mut);font-size:.85rem">No gender data recorded yet.</p></article>{% endif %}</div>
+    <!-- Attendance Trend: same selectable chart as the admin dashboard, scoped to the classes you can see -->
+    <article class="ad-panel" id="attendance-trend">
+      <header><h2><span class="ni">📅</span> Attendance Trend</h2><a href="{{ url_for('student_attendance_hub') }}">Details →</a></header>
+      <div class="ch-controls"><div class="seg" role="group" aria-label="Period">
+        <button type="button" data-att-range="this_week" aria-pressed="true">This week</button>
+        <button type="button" data-att-range="last_week" aria-pressed="false">Last week</button>
+        <button type="button" data-att-range="last_month" aria-pressed="false">Last month</button>
+        <button type="button" data-att-range="last_year" aria-pressed="false">Last year</button></div></div>
+      <div class="ch-note" id="attNote"></div>
+      <div class="chart-wrap" id="attChart"><p class="shc-empty">Loading chart…</p></div>
+    </article>
+  </div>
+
+  <div class="ad-two">
+    <!-- Subject Performance (real data: your classes, this term). data-rc lets the class/term filter redraw it. -->
+    <article class="ad-panel" id="subject-performance" data-rc="rcSubjects">
+      <header><h2><span class="ni">📚</span> Subject Performance</h2><span style="font-size:0.78rem;color:var(--mut)">Avg score · pass rate</span></header>
+      <div class="grade-dist" data-rc-body>
+        {% for s in tx.subjects %}<div class="grade-row"><div class="grade-row-top"><b>{{ s.name }}</b><span>{{ s.avg }}% avg · {{ s.pass }}% pass</span></div>
+          <div class="grade-bar {{ 'g-a' if s.avg >= 70 else 'g-b' if s.avg >= 50 else 'g-c' }}"><i style="width:{{ [s.avg,100]|min }}%"></i></div></div>
+        {% else %}<p style="padding:16px;color:var(--mut);font-size:.85rem">No scores recorded for your classes this term yet.</p>{% endfor %}
+      </div>
+    </article>
+
+    <!-- Pass / Fail distribution (the ONE pass/fail panel on this page) -->
+    <article class="ad-panel" id="pass-fail" data-rc="rcPassFail">
+      <header><h2><span class="ni">✔</span> Pass / Fail Distribution</h2><span style="font-size:0.78rem;color:var(--mut)">{{ term.name if term else '' }}</span></header>
+      <div data-rc-body>
+      {% if pf_total %}{% set circ = 301.6 %}{% set a1 = circ * pf.passed / pf_total %}{% set a2 = circ * pf.failed / pf_total %}{% set a3 = circ * pf.not_assessed / pf_total %}
+      <div class="donut-wrap">
+        <svg viewBox="0 0 120 120" width="120" height="120" role="img" aria-label="{{ pf.passed }} passed, {{ pf.failed }} failed, {{ pf.not_assessed }} not yet assessed">
+          <circle cx="60" cy="60" r="48" fill="none" stroke="#f1f5f9" stroke-width="16" class="pf-track"/>
+          <circle cx="60" cy="60" r="48" fill="none" stroke="#27c25a" stroke-width="16" stroke-dasharray="{{ '%.1f'|format(a1) }} {{ circ }}" transform="rotate(-90 60 60)"/>
+          <circle cx="60" cy="60" r="48" fill="none" stroke="#ef4444" stroke-width="16" stroke-dasharray="{{ '%.1f'|format(a2) }} {{ circ }}" stroke-dashoffset="-{{ '%.1f'|format(a1) }}" transform="rotate(-90 60 60)"/>
+          <circle cx="60" cy="60" r="48" fill="none" stroke="#cbd5e1" stroke-width="16" stroke-dasharray="{{ '%.1f'|format(a3) }} {{ circ }}" stroke-dashoffset="-{{ '%.1f'|format(a1 + a2) }}" transform="rotate(-90 60 60)"/>
+          <text x="60" y="56" text-anchor="middle" font-size="14" font-weight="800" class="pf-num">{{ pf_total }}</text><text x="60" y="72" text-anchor="middle" font-size="9" class="pf-lbl">students</text>
+        </svg>
+        <div class="donut-legend">
+          <span><i class="dot-m" style="background:#27c25a"></i> Passed — {{ pf.passed }}</span>
+          <span><i class="dot-m" style="background:#ef4444"></i> Failed — {{ pf.failed }}</span>
+          <span><i class="dot-m" style="background:#cbd5e1"></i> Not yet assessed — {{ pf.not_assessed }}</span>
+        </div>
+      </div>
+      {% else %}<p style="padding:16px;color:var(--mut);font-size:.85rem">No students in your classes yet.</p>{% endif %}
+      </div>
+    </article>
+  </div>
+
+  <!-- Grade Distribution -->
+  <section class="ad-panels">
+    <article class="ad-panel">
+    <header><h2><span class="ni">◫</span> Grade Distribution</h2><span style="font-size:0.8rem;color:var(--mut)">Your classes · this term</span></header>
+    <div class="grade-dist">
+      {% for g in tx.grades %}<div class="grade-row"><div class="grade-row-top"><b>{{ g.grade }}</b><span>{{ g.pct }}%</span></div><div class="grade-bar {{ g.cls }}"><i style="width:{{ g.pct }}%"></i></div></div>
+      {% else %}<p style="padding:16px;color:var(--mut);font-size:.85rem">No scores recorded yet.</p>{% endfor %}
+    </div>
+  </article>
+    {% if enrolment %}<article class="ad-panel" id="enrolment-by-class">
+      <header><h2><span class="ni">🏫</span> Enrolment by Class</h2><span style="font-size:0.78rem;color:var(--mut)">Active students per class</span></header>
+      <div class="chart-wrap" data-sh-bars='{{ {"labels": enrolment|map(attribute="class_name")|list, "values": enrolment|map(attribute="count")|list, "label": "Enrolment by class", "empty": "No students enrolled yet."}|tojson }}'></div>
+    </article>{% endif %}
+  </section>
+
+  <!-- My Classes (v106) -->
+  <div class="card table-wrap" id="my-classes" style="margin-bottom:16px">
+    <div class="panel-header"><h3><span class="ni">▣</span> My Classes</h3><a href="{{ url_for('teaching_workspace') }}" style="font-size:0.8rem;font-weight:600">View all →</a></div>
+    {% if tx.my_classes %}<table class="data">
+      <thead><tr><th>Class</th><th>Subject</th><th>Students</th><th>Scores</th><th>Avg</th><th>Actions</th></tr></thead>
+      <tbody>
+        {% for m in tx.my_classes %}<tr><td><strong>{{ m.class_name }}</strong></td><td>{{ m.subject_name }}</td><td>{{ m.students }}</td><td>{{ m.done }}/{{ m.students }}</td><td>{{ (m.avg ~ '%') if m.avg is not none else '—' }}</td>
+          <td><a href="{{ url_for('score_entry', class_id=m.class_id, subject_id=m.subject_id) }}">Enter scores</a> · <a href="{{ url_for('roll_call', class_id=m.class_id) }}">Roll Call</a></td></tr>{% endfor %}
+      </tbody></table>{% else %}<p style="padding:16px;color:var(--mut);font-size:.85rem">No subject assignments yet.</p>{% endif %}
+  </div>
+
+
+  <!-- Top Performing | Students Needing Improvement -->
+  <section class="ad-panels">
+    <article class="ad-panel">
+      <header><h2><span class="ni">🏆</span> Top Performing Students</h2><span style="font-size:0.78rem;color:var(--mut)">{{ term.name if term else '' }}</span></header>
+      <div data-slot="top-students">{{ top_students_table(top_students) }}</div>
+    </article>
+    <article class="ad-panel" id="needs-improvement">
+      <header><h2><span class="ni">⚠️</span> Students Needing Improvement</h2><span style="font-size:0.78rem;color:var(--mut)">{{ term.name if term else '' }}</span></header>
+      <div class="table-wrap" style="border:0;box-shadow:none;border-radius:0"><table class="data">
+        <thead><tr><th>Student</th><th>Class</th><th>Avg %</th><th>Weakest subject</th></tr></thead>
+        <tbody>{% for s in tx.needs_improvement %}<tr><td><strong>{{ s.name }}</strong></td><td>{{ s.class }}</td><td><span class="badge badge-red">{{ s.avg }}%</span></td><td>{{ s.weak_subject or '—' }}{% if s.weak_score is not none %} <small>({{ s.weak_score }}%)</small>{% endif %}</td></tr>
+        {% else %}<tr><td colspan="4" style="color:var(--mut)">{% if tx.n_assessed %}✔ No student is below the target right now.{% else %}No scores recorded for this term yet.{% endif %}</td></tr>{% endfor %}</tbody></table></div>
+      <p style="padding:8px 16px 12px;margin:0;font-size:.75rem;color:var(--mut)">Shown when a student's overall average is below 50% or in the failing grade.</p>
+    </article>
+  </section>
+  <!-- Recent Activities | Announcements -->
+  <section class="ad-panels">
+    <article class="ad-panel">
+      <header><h2><span class="ni">🕒</span> Recent Activities</h2><a href="{{ url_for('view_all_activities') }}">View All →</a></header>
+      <ul class="ad-acts">
+        {% for a in activities %}{% set d = (a.description or '')|lower %}
+        <li><span class="a-ico {{ 'a-green' if 'student' in d or 'admitted' in d else 'a-blue' if 'score' in d or 'profile' in d else 'a-orange' }}">{{ '✓' if 'student' in d or 'admitted' in d else '📊' if 'score' in d or 'profile' in d else '📄' }}</span><div><b>{{ a.description }}</b><small>{{ a.actor }} · {{ a.ts }}</small></div></li>
+        {% else %}<li><div><b>No activities recorded yet for your classes.</b></div></li>{% endfor %}
+      </ul>
+    </article>
+    {{ ann_panel(url_for('notifications_inbox')) }}
+  </section>
+</div>
+<script id="adChartsData" type="application/json">{{ {"attendance": tx.attendance}|tojson }}</script>
+{% endblock %}
+{% block extra_scripts %}<script src="{{ url_for('static', filename='js/sh-charts.js') }}"></script><script src="{{ url_for('static', filename='js/teacher-panels.js') }}"></script>{% include "partials/react_cdn.html" %}
+
+<script src="{{ url_for('static', filename='js/react-ui/dashboard-filters.js') }}"></script>{% endblock %}

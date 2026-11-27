@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}Roll Call{% endblock %}
+{% block content %}
+<h1>Roll Call — {{ class_row.name }}</h1>
+<p style="color:#666; font-size:0.9rem;">
+    Attendance is recorded for <strong>today only</strong> ({{ now_label }}, school time).
+</p>
+<details class="hlp"><summary class="hlp-t">How this works</summary>
+<p class="muted hlp-b" style="font-size:0.9rem;">
+    The date and time come from the school server — the
+    device clock and any date you type are ignored. Everyone defaults to Present; switch the students who are absent, late or excused, then save.
+</p></details>
+
+<div class="card">
+    <div style="display:flex; align-items:center; gap:0.75rem; flex-wrap:wrap; margin-bottom:1rem;">
+        <span class="badge">Today: {{ today|dmy }}</span>
+        <a class="btn btn-primary btn-sm" href="{{ url_for('class_register', class_id=class_row.id) }}">Class register</a>
+        <a class="btn btn-primary btn-sm" style="margin-left:auto;" href="{{ url_for('roll_call_history', class_id=class_row.id) }}">View Attendance History</a>
+    </div>
+
+    {% if not students %}
+    <p style="color:#999;">No active students in this class yet.</p>
+    {% else %}
+    {% if recorded %}
+    <p class="badge" style="background:#e8f5e9;color:#1b5e20">Today's attendance has been recorded. Changes need a correction with a reason.</p>
+    {% endif %}
+    <form method="POST">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        {% if recorded %}<input type="hidden" name="mode" value="correct">{% endif %}
+        <div class="table-responsive"><table class="table table-hover align-middle">
+            <tr><th>Admission No.</th><th>Student</th><th>Present</th><th>Absent</th><th>Late</th><th>Excused</th></tr>
+            {% for s in students %}
+            {% set current = existing.get(s.id, 'present') %}
+            <tr>
+                <td>{{ s.admission_no }}</td>
+                <td>{{ student_full_name(s) }}</td>
+                {% for st in statuses %}
+                <td><input type="radio" name="status_{{ s.id }}" value="{{ st }}" {% if current == st %}checked{% endif %} class="form-check-input"></td>
+                {% endfor %}
+            </tr>
+            {% endfor %}
+        </table></div>
+        {% if recorded %}
+        <label style="margin-top:1rem">Reason for correction (required)<input type="text" name="correction_reason" maxlength="300" required class="form-control"></label>
+        <button class="btn btn-primary" type="submit" style="margin-top:1rem;">Save correction for {{ today|dmy }}</button>
+        {% else %}
+        <button class="btn btn-primary" type="submit" style="margin-top:1rem;">Save Roll Call for {{ today|dmy }}</button>
+        {% endif %}
+    </form>
+    {% endif %}
+</div>
+{% endblock %}

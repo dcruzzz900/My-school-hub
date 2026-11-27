@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% block title %}Student Profile{% endblock %}
+{% block content %}
+<h1>Student Profile</h1>
+
+<div class="card">
+    <h3>{{ student_full_name(student) }}</h3>
+    <div class="grid-2">
+        <div>
+            {% if student.photo_filename %}
+            <img class="passport-img" src="{{ url_for('student_photo', student_id=student.id) }}" alt="Passport photo"
+                >
+            {% endif %}
+            <p><b>Admission No. / Register No.:</b> {{ student.admission_no }}</p>
+            <p><b>Class / Arm:</b> {{ class_row.name }}</p>
+            <p><b>Gender:</b> {{ student.gender or '—' }}</p>
+            <p><b>Date of Birth:</b> {{ student.date_of_birth|dmy if student.date_of_birth else '—' }}</p>
+            <p><b>Religion:</b> {{ student.religion or '—' }}</p>
+            <p><b>Status:</b> {{ student.status or 'Active' }}</p>
+            <p><b>Student's Phone:</b> {{ student.phone or '—' }}</p>
+            <p><b>State / LGA:</b> {{ student.state or '—' }} / {{ student.lga or '—' }}</p>
+            <p><b>Tribe:</b> {{ student.tribe or '—' }}</p>
+            <p><b>Address:</b> {{ student.address or '—' }}</p>
+            <p><b>Date of Admission:</b> {{ student.date_of_admission|dmy if student.date_of_admission else '—' }}</p>
+            <p><a class="btn btn-primary btn-sm" href="{{ url_for('student_profile_edit', student_id=student.id) }}">Edit Full Profile</a></p>
+        </div>
+        <div>
+            <p><b>Parent/Guardian Name:</b> {{ student.parent_name or '—' }}</p>
+            <p><b>Relationship:</b> {{ student.parent_relationship or '—' }}</p>
+            <p><b>Parent/Guardian Address:</b> {{ student.parent_address or '—' }}</p>
+            <p><b>Parent/Guardian Email:</b> {{ student.parent_email or '—' }}</p>
+            <p><b>Parent/Guardian Phone:</b> {{ student.parent_phone or '—' }}</p>
+            {% if student.parent_phone or student.parent_email %}
+            <p><a href="{{ url_for('parent_profile', student_id=student.id) }}">View Parent Profile &rarr;</a></p>
+            {% endif %}
+            <p><b>Student Login:</b> {% if student.username %}{{ student.username }} (active){% else %}Not set up{% endif %}</p>
+        </div>
+    </div>
+</div>
+
+<div class="card">
+    <h3>Passport Photo</h3>
+    <p style="font-size:0.9rem; color:#666;">One passport photograph is used everywhere (result sheets, dashboards, parent and teacher views). To upload, replace or remove it, use <a href="{{ url_for('student_profile_edit', student_id=student.id) }}">Edit Profile &rarr; Photograph</a>.</p>
+    {% if student.photo_filename %}<img class="passport-img" src="{{ url_for('student_photo', student_id=student.id) }}" alt="Passport photo">{% else %}<p class="muted">No photograph uploaded yet.</p>{% endif %}
+</div>
+
+{% if enrollment_history %}
+<div class="card">
+    <h3>Academic History</h3>
+    <div class="table-responsive"><table class="table table-hover align-middle">
+        <tr><th>Session</th><th>Class / Arm</th></tr>
+        {% for e in enrollment_history %}
+        <tr><td>{{ e.session_name }}</td><td>{{ e.class_name }}</td></tr>
+        {% endfor %}
+    </table></div>
+</div>
+{% endif %}
+
+<div class="card">
+    <h3>Student Login</h3>
+    <details class="hlp"><summary class="hlp-t">How this works</summary>
+    <p class="muted hlp-b" style="font-size:0.9rem;">
+        Give this student their own login so they can view their published results
+        online. They can only ever see their own results, and only once a term has
+        been published (Setup → Terms).
+    </p></details>
+    <form method="POST" action="{{ url_for('set_student_login', student_id=student.id) }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <label>Username</label>
+        <input type="text" name="username" value="{{ student.username or '' }}" required class="form-control">
+        <label>Password {% if student.username %}(leave blank to keep the current one){% endif %}</label>
+        <input type="password" name="password" {% if not student.username %}required{% endif %} minlength="6" class="form-control">
+        <button class="btn btn-primary" type="submit">{% if student.username %}Update{% else %}Create{% endif %} Student Login</button>
+    </form>
+    {% if student.username %}
+    <form method="POST" action="{{ url_for('remove_student_login', student_id=student.id) }}" style="margin-top:0.75rem;"
+          onsubmit="return confirm('Remove this student\'s login? They will no longer be able to sign in.');">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="btn btn-primary btn-sm" style="background:#b3261e;" type="submit">Remove Login</button>
+    </form>
+    {% endif %}
+</div>
+{% endblock %}

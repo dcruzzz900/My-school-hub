@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}Staff roles{% endblock %}
+{% block content %}
+<h1>Roles — {{ user.name }}</h1>
+<details class="hlp"><summary class="hlp-t">How roles work</summary><p class="muted hlp-b">A staff member can hold several roles at once. Their permissions are the combination of every active role. Adding or removing a role takes effect immediately. Score entry still depends on the subject and class actually assigned to them.</p></details>
+<div class="card"><h3>Title (optional)</h3>
+<form method="POST" action="{{ url_for('staff_set_title', user_id=user.id) }}" class="form-grid"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+<label>Title<select name="title" class="form-select"><option value="">No title</option>{% for t in staff_title_options() %}<option {% if user.title == t %}selected{% endif %}>{{ t }}</option>{% endfor %}</select></label>
+<label>Or add a school-defined title<input name="custom_title" maxlength="20" placeholder="e.g. Engr., Rev., Alhaji" class="form-control"></label>
+<button class="btn btn-primary" type="submit">Save title</button></form><p class="muted">Shown as: <b>{{ user|staff_name }}</b></p></div>
+<div class="card"><h3>Active roles</h3>
+<div class="table-responsive"><table class="table table-hover align-middle"><tr><th>Role</th><th>Scope</th><th></th></tr>
+{% for a in assignments %}<tr><td>{{ a.role }}</td><td>{{ [a.school_level, ('class #' ~ a.class_id) if a.class_id else '', ('subject #' ~ a.subject_id) if a.subject_id else '']|select|join(' · ') }}</td>
+<td><form method="POST" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="action" value="remove"><input type="hidden" name="assignment_id" value="{{ a.id }}"><button class="btn btn-sm btn-secondary" type="submit">Remove</button></form></td></tr>
+{% else %}<tr><td colspan="3" class="muted">No role assignments yet.</td></tr>{% endfor %}</table></div></div>
+<div class="card"><h3>Add a role</h3>
+<form method="POST" class="form-grid"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="action" value="add">
+<label>Role<select name="role" required class="form-select">{% for r in roles %}<option>{{ r }}</option>{% endfor %}</select></label>
+<label>Class/arm (optional)<select name="class_id" class="form-select"><option value="">All</option>{% for c in classes %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}</select></label>
+<label>Subject (optional)<select name="subject_id" class="form-select"><option value="">All</option>{% for s in subjects %}<option value="{{ s.id }}">{{ s.name }}</option>{% endfor %}</select></label>
+<button class="btn btn-primary" type="submit">Add role</button></form></div>
+<p><a class="btn btn-secondary" href="{{ url_for('admin_teachers') }}">Back to staff</a></p>
+{% endblock %}

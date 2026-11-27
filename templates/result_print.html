@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{ student_full_name(student) }} — {{ term.name }} Result</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/result-sheet.css') }}">
+<style>body{margin:0;background:#e9ecef}.rs-toolbar{position:sticky;top:0;display:flex;flex-wrap:wrap;gap:8px;justify-content:center;align-items:center;padding:8px;background:#222}.rs-toolbar button,.rs-toolbar a{padding:8px 16px;border-radius:6px;border:0;background:#fff;color:#111;font:600 14px Arial;text-decoration:none;cursor:pointer}.rs-font-ctl{display:flex;align-items:center;gap:0;background:#fff;border-radius:6px;overflow:hidden}.rs-font-ctl button{padding:8px 14px;border-radius:0}.rs-font-ctl button:disabled{opacity:.4;cursor:default}.rs-font-ctl span{padding:0 10px;font:600 13px Arial;color:#444;min-width:38px;text-align:center}.rs-font-ctl .rs-font-reset{font-size:12px;padding:8px 10px;border-left:1px solid #ddd}.rs-wrap{padding:12px 0}.rs-wrap .rs-sheet{box-shadow:0 2px 10px rgba(0,0,0,.25)}@media print{body{background:#fff}.rs-toolbar{display:none}.rs-wrap{padding:0}.rs-overflow-warning{display:none!important}}
+.rs-overflow-warning{display:none;sticky:0;background:#fff3cd;color:#664d03;border-bottom:1px solid #ffe69c;padding:10px 16px;font:600 13px/1.4 Arial;text-align:center}.rs-overflow-warning.is-shown{display:block}
+</style>
+<!-- V85: orientation, incl. 'auto' (decided below); V91: paper size, see rsPageSize script. -->
+<style id="rsPageSize">@page{size:{{ (rs.page_h_mm if (rs.page_orientation == 'landscape' and not (cumulative and cumulative.terms)) else rs.page_w_mm) }}mm {{ (rs.page_w_mm if (rs.page_orientation == 'landscape' and not (cumulative and cumulative.terms)) else rs.page_h_mm) }}mm;margin:0}</style>
+</head>
+<body class="rs-print-page">
+<div class="rs-overflow-warning no-print" id="rsOverflowWarning">This result doesn't fit legibly on one page at the school's chosen font size, so it will print onto a second page instead of being shrunk further. To get it back onto one page: shorten a comment, turn off an optional section in Result Display Settings, or reduce the font size below.</div>
+<div class="rs-toolbar no-print">
+<span class="rs-font-ctl" role="group" aria-label="Font size">
+  <button type="button" id="rsFontMinus" aria-label="Decrease font size">&minus;</button>
+  <span id="rsFontLevel">100%</span>
+  <button type="button" id="rsFontPlus" aria-label="Increase font size">+</button>
+  <button type="button" id="rsFontReset" class="rs-font-reset">Reset</button>
+</span>
+<button type="button" id="rsPrint">Print</button><a href="{{ pdf_url }}" id="rsDownload">Download PDF</a><a href="{{ back_url }}">Close</a></div>
+<div class="rs-wrap">{% include "_result_sheet.html" %}</div>
+<script>
+/* Page & print settings, from the school's Result Display Settings:
+   - RS_ORIENTATION: 'portrait', 'landscape', or 'auto' (decide per result -- see decideOrientation below).
+   - RS_LANDSCAPE: the orientation actually in effect right now (starts as the saved choice; for
+     'auto' this is re-decided, per result, the first time fit() runs).
+   - RS_FONT_SCALE: a flat zoom factor for the school's preferred print size (small/normal/large).
+   - RS_FIT_TO_PAGE: whether an overflowing sheet is auto-shrunk onto one page, or left to flow onto more than one.
+   One page (when Fit to Page is on): if the sheet is taller than the page, scale it down so nothing is cut off or
+   pushed to a second page; otherwise (or when Fit to Page is off and it already fits) pad it to fill the page. */
+// V98: when this page is showing the Cumulative/Annual state (cumulative and cumulative.terms --
+// the same check _result_sheet.html itself uses), its Cumulative/Annual Performance table grows
+// wider with every extra term in the session, so this page always auto-picks whichever orientation
+// needs the least shrinking to stay legible on one page, regardless of the school's saved "Page
+// orientation" setting -- a genuine per-term sheet (no cumulative table on the page) still honors
+// that setting exactly as before.
+var RS_ORIENTATION = {{ ('portrait' if (cumulative and cumulative.terms) else (rs.page_orientation or 'portrait'))|tojson }};
+var RS_LANDSCAPE = {{ (rs.page_orientation == 'landscape' and not (cumulative and cumulative.terms))|tojson }};
+var RS_FONT_SCALE = {{ (rs.font_scale_factor or 1.0)|tojson }};
+var RS_FIT_TO_PAGE = {{ (rs.fit_to_page if rs.fit_to_page is defined else true)|tojson }};
+// V91: the school's configured PORTRAIT page size in mm (width <= height) -- A4's 210x297 by
+// default, but any of A3/A5/Letter/Legal/Foolscap/Custom once set in Result Display Settings.
+// Every mm figure below (decideOrientation, fit, the @page rule) is driven from these two
+// numbers instead of a hardcoded A4, so the same mechanism generalizes to every paper size.
+var RS_PAGE_W_MM = {{ (rs.page_w_mm or 210)|tojson }};
+var RS_PAGE_H_MM = {{ (rs.page_h_mm or 297)|tojson }};
+(function(){
+// On-screen Decrease(-)/Increase(+)/Reset font control: a reading convenience for whoever is
+// viewing/printing THIS sheet right now, on top of the school's saved print-size preference
+// (RS_FONT_SCALE) rather than replacing it. Resets to 100% (i.e. the school's own setting) on
+// every page load -- it's a per-view adjustment, not something that overrides the saved
+// setting for anyone else. The chosen level is carried onto the Download PDF link so a PDF
+// started from here matches what's on screen, not a silent revert to the default.
+var STEPS=[0.8,0.88,0.94,1,1.06,1.12,1.2,1.3,1.4], live=1;
+// FIT_FLOOR: the smallest this page will ever shrink a result to. Below this, printed text on A4
+// stops being comfortably readable (this is about a 7.5pt effective size off this sheet's 10.5pt
+// base) -- so Fit to Page never shrinks past it. If the result is STILL taller than one page even
+// at this floor, we stop trying to force it onto one page at all: it's left at the floor size and
+// allowed to flow naturally onto a second page (never clipped, nothing hidden), and a warning is
+// shown here so whoever is preparing the result sees it and can shorten/adjust it before publishing.
+var FIT_FLOOR=0.72;
+// RS_ORIENTATION=='auto': genuinely measure this result's own rendered height at BOTH page widths
+// (not a heuristic based on subject count or comment length) and keep whichever orientation needs
+// LESS shrinking to fit one page -- i.e. stays most legible. Ties go to portrait, since that's the
+// more familiar shape for a single student's result and the one nearly everyone already expects.
+// Runs through the exact same Chromium rendering Preview/Print/PDF all share (html_pdf.py re-fires
+// 'beforeprint' before building the PDF), so the PDF ends up with whichever orientation this decided,
+// not a separate guess made some other way.
+// result-sheet.css gives .rs-sheet a max-width:100% (a mobile-screen convenience, so the sheet
+// never overflows a narrow phone viewport) -- but the print/PDF viewport Chromium renders this
+// page in (html_pdf.py) is a FIXED, portrait-width one, so without clearing max-width here a
+// '297mm' measurement would silently clamp straight back down to that same portrait width,
+// landscape would never actually get the wider layout it's supposed to, and decideOrientation()
+// could never detect any real difference between the two orientations. Cleared only while actually
+// measuring/rendering landscape, so ordinary responsive behaviour (on-screen preview, portrait
+// printing, mobile) is untouched.
+function decideOrientation(){
+  var s=document.querySelector('.rs-sheet');if(!s)return RS_LANDSCAPE;
+  // fit() runs more than once (page load, then again just before print/PDF) and the EARLIER run
+  // may have left its own minHeight/height pinning the sheet to whatever it fit on that earlier
+  // pass -- without clearing those too, this measurement would just read that leftover size back,
+  // never the real content height at each width, and could never detect a genuine difference.
+  // result-sheet.css's own .rs-sheet{min-height:277mm} is a fixed, portrait-page-height assumption
+  // baked into the stylesheet -- clearing the INLINE style alone just falls back to that 277mm
+  // floor, which would pin even a short landscape-width measurement to a portrait-tall minimum, so
+  // it's explicitly zeroed (not merely cleared) for the measurement itself.
+  var ow=s.style.width,ob=s.style.boxSizing,oz=s.style.zoom,om=s.style.maxWidth,omh=s.style.minHeight,oh=s.style.height;
+  s.style.zoom='';s.style.boxSizing='border-box';s.style.minHeight='0';s.style.height='';
+  s.style.maxWidth='none';s.style.width=RS_PAGE_W_MM+'mm';var hPortrait=s.scrollHeight;
+  s.style.width=RS_PAGE_H_MM+'mm';var hLandscape=s.scrollHeight;
+  s.style.width=ow;s.style.boxSizing=ob;s.style.zoom=oz;s.style.maxWidth=om;s.style.minHeight=omh;s.style.height=oh;
+  var maxPortrait=RS_PAGE_H_MM*96/25.4-8,maxLandscape=RS_PAGE_W_MM*96/25.4-8;
+  var zPortrait=Math.min(1,Math.max(FIT_FLOOR,(maxPortrait/hPortrait)*0.965));
+  var zLandscape=Math.min(1,Math.max(FIT_FLOOR,(maxLandscape/hLandscape)*0.965));
+  return zLandscape>zPortrait+0.01;  // landscape only wins if it meaningfully reduces shrinking
+}
+function fit(){var s=document.querySelector('.rs-sheet');if(!s)return;
+if(RS_ORIENTATION==='auto'){
+  var wantLandscape=decideOrientation();
+  if(wantLandscape!==RS_LANDSCAPE){
+    RS_LANDSCAPE=wantLandscape;
+    var ps=document.getElementById('rsPageSize');
+    if(ps)ps.textContent='@page{size:'+(RS_LANDSCAPE?(RS_PAGE_H_MM+'mm '+RS_PAGE_W_MM+'mm'):(RS_PAGE_W_MM+'mm '+RS_PAGE_H_MM+'mm'))+';margin:0}';
+  }
+}
+var pageWmm=RS_LANDSCAPE?RS_PAGE_H_MM:RS_PAGE_W_MM,pageHmm=RS_LANDSCAPE?RS_PAGE_W_MM:RS_PAGE_H_MM;
+// '0', not '', while measuring h: result-sheet.css's .rs-sheet{min-height:277mm} is a fixed
+// portrait-page-height assumption, and simply clearing the inline style would just fall back to
+// that stylesheet value, wrongly inflating h (and so the shrink decision) whenever landscape's own,
+// shorter page height is what should actually matter.
+s.style.zoom='';s.style.height='';s.style.minHeight='0';s.style.boxSizing='border-box';
+s.style.maxWidth=RS_LANDSCAPE?'none':'';s.style.width=pageWmm+'mm';
+var max=pageHmm*96/25.4-8;var h=s.scrollHeight;
+var base=(RS_FONT_SCALE||1)*live,fitOn=RS_FIT_TO_PAGE!==false,overflow=(h*base)>max;
+var warn=document.getElementById('rsOverflowWarning'),stillOverflows=false;
+if(fitOn&&overflow){
+  var z=Math.max(FIT_FLOOR,(max/h)*0.965);
+  stillOverflows=(h*z)>max+1;  // even at the legibility floor, it's still taller than one page
+  s.style.zoom=z;s.style.maxWidth='none';s.style.width=(pageWmm/z)+'mm';
+  if(!stillOverflows){s.style.minHeight=(max/z-1)+'px';}  // fits: pad to exactly one page
+  // else: leave it at the floor size and let it grow past one page naturally -- never shrink further.
+}else{s.style.zoom=base;s.style.maxWidth='none';s.style.width=(pageWmm/base)+'mm';if(!overflow||fitOn){s.style.minHeight=(max/base-1)+'px';}}
+if(warn)warn.classList.toggle('is-shown',stillOverflows);
+s.style.height='';}
+function updateControls(){
+  var lvl=document.getElementById('rsFontLevel');if(lvl)lvl.textContent=Math.round(live*100)+'%';
+  var minus=document.getElementById('rsFontMinus'),plus=document.getElementById('rsFontPlus');
+  if(minus)minus.disabled=live<=STEPS[0];
+  if(plus)plus.disabled=live>=STEPS[STEPS.length-1];
+  var dl=document.getElementById('rsDownload');
+  if(dl&&dl.getAttribute('href')){
+    var href=dl.getAttribute('href').split('&scale=')[0].split('?scale=')[0];
+    dl.setAttribute('href',href+(href.indexOf('?')===-1?'?':'&')+'scale='+live.toFixed(2));
+  }
+}
+function step(dir){var i=STEPS.indexOf(live);if(i===-1){i=STEPS.indexOf(1);}
+  i=Math.max(0,Math.min(STEPS.length-1,i+dir));live=STEPS[i];fit();updateControls();}
+// Print = the browser's own native print dialog, called directly on this already-fitted HTML --
+// NOT a redirect to the PDF (that was tried first, but on many phones and installed/PWA browsing
+// contexts, navigating straight to a PDF response just force-downloads it into Downloads instead
+// of showing it to view/print, which is exactly the broken "Print downloads a file" experience
+// this replaces). fit() re-runs right before print (see the 'beforeprint' listener below) so what
+// comes out of the print dialog matches the one-page shrink on screen, and result-sheet.css already
+// forces exact color reproduction in print (-webkit-print-color-adjust/print-color-adjust:exact).
+// Download PDF (the toolbar link) is unchanged and still gives an actual PDF file to save.
+function doPrint(){
+  fit();
+  window.print();
+}
+var mEl=document.getElementById('rsFontMinus'),pEl=document.getElementById('rsFontPlus'),rEl=document.getElementById('rsFontReset'),prEl=document.getElementById('rsPrint');
+if(mEl)mEl.addEventListener('click',function(){step(-1);});
+if(pEl)pEl.addEventListener('click',function(){step(1);});
+if(rEl)rEl.addEventListener('click',function(){live=1;fit();updateControls();});
+if(prEl)prEl.addEventListener('click',doPrint);
+window.addEventListener('load',function(){fit();updateControls();});
+window.addEventListener('beforeprint',fit);window.addEventListener('resize',fit);
+{% if autoprint %}window.addEventListener('load',function(){setTimeout(doPrint,350);});{% endif %}
+})();
+</script>
+</body></html>
