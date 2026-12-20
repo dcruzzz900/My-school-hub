@@ -1,0 +1,19 @@
+{# Live online-users card. Super Admin: platform total + per-school rows. School Admin/Sub-Admin: own school only. Server-rendered, then
+   refreshed by static/js/presence.js without a page reload. #}
+{% set ou = online_users_summary() %}
+{% if ou %}
+<section class="card online-card" data-online-widget data-scope="{{ ou.scope }}" data-url="{{ url_for('presence_online') }}" aria-live="polite" aria-label="Users currently online">
+  <div class="online-head"><h2 class="online-title"><span class="online-dot" aria-hidden="true"></span>Online now</h2>
+    <span class="online-total"><b data-online-total>{{ ou.total }}</b> <small>online</small></span></div>
+  {% if ou.scope == 'platform' %}
+  <p class="muted online-note">Active in the last <span data-online-timeout>{{ (ou.timeout / 60) | round(1) | string | replace('.0','') }}</span> min. Platform admins online: <b data-online-platform>{{ ou.platform_admins }}</b>.</p>
+  <div class="online-scroll"><table class="table online-table"><caption class="visually-hidden">Online users by school</caption>
+    <thead><tr><th>School</th><th>Total</th><th>Admins</th><th>Staff</th><th>Students</th><th>Parents</th></tr></thead>
+    <tbody data-online-schools>{% for s in ou.schools %}<tr><td>{{ s.name }}</td><td><b>{{ s.total }}</b></td><td>{{ s.admins }}</td><td>{{ s.staff }}</td><td>{{ s.students }}</td><td>{{ s.parents }}</td></tr>{% else %}<tr><td colspan="6" class="muted">No schools yet.</td></tr>{% endfor %}</tbody></table></div>
+  {% else %}
+  <p class="muted online-note">Your school only &middot; active in the last <span data-online-timeout>{{ (ou.timeout / 60) | round(1) | string | replace('.0','') }}</span> min.</p>
+  <div class="online-pills"><span>Admins <b data-online-admins>{{ ou.admins }}</b></span><span>Staff <b data-online-staff>{{ ou.staff }}</b></span><span>Students <b data-online-students>{{ ou.students }}</b></span><span>Parents <b data-online-parents>{{ ou.parents }}</b></span></div>
+  <ul class="online-people" data-online-users>{% for u in ou.users %}<li>{{ u.name }} <small>{{ 'Admin' if u.group == 'admin' else 'Staff' }}</small></li>{% else %}<li class="muted">No staff online.</li>{% endfor %}</ul>
+  {% endif %}
+</section>
+{% endif %}

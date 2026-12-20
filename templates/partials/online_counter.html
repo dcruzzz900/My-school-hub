@@ -1,0 +1,12 @@
+{# Small circular live "users online" counter for the topbar. Rendered ONLY for the Super Admin and the School Admin (online_users_summary()
+   returns nothing for everyone else). Click opens the list of who is online; static/js/presence.js keeps both fresh without a reload. #}
+{% set _oc = online_users_summary() %}
+{% if _oc %}
+<div class="oc" data-online-counter data-url="{{ url_for('presence_online') }}">
+  <button type="button" class="oc-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="ocPanel" title="Users online" aria-label="{{ _oc.total }} users online. Show who is online"><span class="oc-dot" aria-hidden="true"></span><span class="oc-n" data-oc-total>{{ _oc.total }}</span></button>
+  <div class="oc-panel" id="ocPanel" role="dialog" aria-label="Users currently online" hidden>
+    <div class="oc-head"><b>Online now <span class="oc-sub">(<span data-oc-total>{{ _oc.total }}</span>)</span></b><button type="button" class="oc-close" aria-label="Close">&times;</button></div>
+    <div class="oc-body" data-oc-list aria-live="polite">Loading&hellip;</div>
+  </div>
+</div>
+{% endif %}

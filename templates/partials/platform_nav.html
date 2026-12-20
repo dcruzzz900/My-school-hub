@@ -1,0 +1,37 @@
+{# Super Admin sidebar. Every item links to an existing platform route. Groups with sub-pages get a chevron toggle (static/js/platform-nav.js);
+   the group holding the current page opens by itself and the current item is highlighted (also re-checked in JS by URL, longest match wins).
+   Toggle buttons are NOT .nav-item on purpose: modern-shell.js closes the drawer when a .nav-item is tapped, and opening a submenu must not. #}
+{% set ep = request.endpoint or '' %}
+{% set groups = [
+  {'key':'dashboard','icon':'⌂','label':'Dashboard','endpoint':'platform_dashboard','match':['platform_dashboard'],'subs':[]},
+  {'key':'schools','icon':'🏫','label':'Schools','endpoint':'platform_schools','match':['platform_schools','platform_control_center','platform_new_school','platform_school_verification','platform_school_provisioning','platform_activation_requests'],'subs':[
+     ('All Schools','platform_schools'),('Add School','platform_new_school'),('Control Center','platform_control_center'),('Activation Requests','platform_activation_requests')]},
+  {'key':'subscriptions','icon':'◈','label':'Subscriptions','endpoint':'platform_subscription_manager','match':['platform_subscription_manager','platform_subscription_history','platform_subscriptions','platform_plans'],'subs':[
+     ('Subscription Manager','platform_subscription_manager'),('Plans','platform_plans'),('Subscriptions','platform_subscriptions')]},
+  {'key':'users','icon':'👥','label':'Users','endpoint':'platform_users','match':['platform_users','platform_roles','platform_role_new','platform_online_users'],'subs':[
+     ('All Users','platform_users'),('Online Users','platform_online_users'),('Roles','platform_roles')]},
+  {'key':'reports','icon':'▤','label':'Reports','endpoint':'platform_reports_hub','match':['platform_reports_hub','platform_billing','platform_billing_analytics','platform_billing_reports','platform_billing_operations'],'subs':[
+     ('Reports Hub','platform_reports_hub'),('Billing','platform_billing'),('Billing Analytics','platform_billing_analytics'),('Billing Reports','platform_billing_reports')]},
+  {'key':'audit','icon':'📜','label':'Audit Logs','endpoint':'platform_audit_hub','match':['platform_audit_hub','platform_audit','platform_audit_history','platform_security_audit'],'subs':[
+     ('Audit Logs','platform_audit_hub'),('Audit History','platform_audit_history'),('Security Audit','platform_security_audit')]},
+  {'key':'settings','icon':'⚙','label':'Settings','endpoint':'platform_settings_hub','match':['platform_settings_hub','platform_backups','platform_notifications','platform_announcements','platform_custom_fields'],'subs':[
+     ('Settings','platform_settings_hub'),('Backups','platform_backups'),('Notifications','platform_notifications'),('Announcements','platform_announcements'),('Custom Fields','platform_custom_fields')]},
+] %}
+<nav id="platformNav" aria-label="Super Admin">
+{% for g in groups %}{% set here = ep in g.match or (g.key == 'reports' and ep.startswith('billing_finalization')) %}
+  {% if g.subs %}
+  <div class="nav-group-wrap{{ ' open' if here }}" data-nav-group="{{ g.key }}">
+    <div class="nav-row">
+      <a class="nav-item{{ ' active' if here }}" href="{{ url_for(g.endpoint) }}" data-nav-parent{% if here %} aria-current="{{ 'page' if ep == g.endpoint else 'true' }}"{% endif %}><span class="ni">{{ g.icon }}</span>{{ g.label }}</a>
+      <button class="nav-toggle" type="button" aria-expanded="{{ 'true' if here else 'false' }}" aria-controls="sub-{{ g.key }}" aria-label="{{ g.label }} submenu"><span aria-hidden="true">▾</span></button>
+    </div>
+    <div class="nav-sub" id="sub-{{ g.key }}" role="group" aria-label="{{ g.label }}"{% if not here %} hidden{% endif %}>
+      {% for label, endpoint in g.subs %}<a class="nav-sub-item{{ ' active' if ep == endpoint }}" href="{{ url_for(endpoint) }}"{% if ep == endpoint %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}
+    </div>
+  </div>
+  {% else %}
+  <a class="nav-item{{ ' active' if here }}" href="{{ url_for(g.endpoint) }}"{% if here %} aria-current="page"{% endif %}><span class="ni">{{ g.icon }}</span>{{ g.label }}</a>
+  {% endif %}
+{% endfor %}
+<a class="nav-item" href="{{ url_for('platform_logout') }}"><span class="ni">⎋</span>Logout</a>
+</nav>

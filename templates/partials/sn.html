@@ -1,0 +1,6 @@
+{# Serial-number column for any student table. S/N is always the FIRST column and is a display value only (never stored).
+   Usage: {% from "partials/sn.html" import sn_th, sn_td %}  header: {{ sn_th() }} (or sn_th(2) with rowspan)  row: {{ sn_td(s.sn) }}
+   Add data-sn-table (and data-sn-start="N" on later pages) to the <table>, data-sn-row to each student <tr>, and load
+   js/serial-number.js to keep the numbers right after search / sort / filter. #}
+{% macro sn_th(rowspan=none) %}<th class="sn-col" scope="col"{% if rowspan %} rowspan="{{ rowspan }}"{% endif %}>S/N</th>{% endmacro %}
+{% macro sn_td(n) %}<td class="sn-col">{{ n }}</td>{% endmacro %}

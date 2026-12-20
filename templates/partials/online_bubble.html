@@ -1,0 +1,13 @@
+{# V155: small circular live "online users" counter for the TOP BAR. Rendered only when online_users_summary() returns data, which it does
+   for the Super Admin (whole platform) and the School Admin (own school) and for nobody else. Click / tap opens the list of people online
+   right now; static/js/presence.js keeps the number and the list live without a reload. #}
+{% set _ob = online_users_summary() %}{% if _ob %}
+<div class="online-bubble-wrap no-print" data-online-bubble data-scope="{{ _ob.scope }}" data-url="{{ url_for('presence_online') }}">
+  <button type="button" class="online-bubble" id="onlineBubbleBtn" aria-haspopup="dialog" aria-expanded="false" aria-controls="onlinePanel" title="Users online now" aria-label="{{ _ob.total }} online. Show who is online"><span class="online-bubble-dot" aria-hidden="true"></span><b data-ob-count>{{ _ob.total if _ob.total < 100 else '99+' }}</b></button>
+  <div class="online-panel" id="onlinePanel" role="dialog" aria-label="Users online now" hidden>
+    <div class="online-panel-head"><b>Online now <span class="online-panel-n">(<span data-ob-total>{{ _ob.total }}</span>)</span></b><button type="button" class="online-panel-close" aria-label="Close list">&times;</button></div>
+    <p class="online-panel-note">{{ 'All schools' if _ob.scope == 'platform' else 'Your school only' }} &middot; active in the last <span data-ob-timeout>{{ (_ob.timeout / 60) | round(1) | string | replace('.0','') }}</span> min</p>
+    <ul class="online-panel-list" data-ob-list aria-live="polite">{% for u in _ob.people %}<li><span class="op-name">{{ u.name }}</span><small>{{ u.label }}{% if u.school %} &middot; {{ u.school }}{% endif %}</small></li>{% else %}<li class="op-empty">No one else is online.</li>{% endfor %}</ul>
+  </div>
+</div>
+{% endif %}

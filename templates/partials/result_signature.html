@@ -1,0 +1,6 @@
+{# ONE signature block for every result sheet layout (the layouts are CSS themes of _result_sheet.html).
+   result_signature(role, sig, name, show_sig, show_date, date_text)
+     show_sig OFF  -> no signature, no line, no space (only the date, if that is on)
+     show_sig ON   -> the prepared signature image sitting just above the line, or an empty line to sign by hand if none is stored
+   Styling lives in result-sheet.css (.result-signature*). #}
+{% macro result_signature(role, sig, name, show_sig, show_date, date_text) %}{% if show_sig or show_date %}<div class="result-signature">{% if show_sig %}<div class="result-signature-sign">{% if sig %}<img class="result-signature-img" src="{{ sig }}" alt="{{ role }} signature" decoding="sync" loading="eager">{% else %}<i class="result-signature-space"></i>{% endif %}<i class="result-signature-line"></i><span class="result-signature-name">{{ role }}{% if name %}: {{ name }}{% endif %}</span></div>{% endif %}{% if show_date %}<small>Date: {{ date_text }}</small>{% endif %}</div>{% endif %}{% endmacro %}
