@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Score Entry — All Classes{% endblock %}
+{% block content %}
+<h1>Score Entry — All Classes &amp; Subjects</h1>
+<p class="muted" style="font-size:.9rem">{{ term.session_name }} · {{ term.name }}. You have <b>view-only</b> access to scores. Scores can be entered or changed only by the teacher assigned to each subject (or by you, for a subject you are assigned).</p>
+<form method="get" class="card no-print" style="display:flex;flex-wrap:wrap;gap:10px;align-items:end">
+  <label>Class<select name="class_id" class="form-select"><option value="">All classes</option>{% for c in classes %}<option value="{{ c.id }}" {{ 'selected' if f_class == c.id }}>{{ c.name }}</option>{% endfor %}</select></label>
+  <label>Subject<select name="subject_id" class="form-select"><option value="">All subjects</option>{% for s in subjects %}<option value="{{ s.id }}" {{ 'selected' if f_subject == s.id }}>{{ s.name }}</option>{% endfor %}</select></label>
+  <label>Entry status<select name="status" class="form-select"><option value="">Any</option>{% for k,v in [('complete','Complete'),('partial','Partly entered'),('none','Nothing entered')] %}<option value="{{ k }}" {{ 'selected' if f_status == k }}>{{ v }}</option>{% endfor %}</select></label>
+  <button class="btn btn-primary" type="submit">Filter</button>
+</form>
+<div class="card table-wrap"><div class="table-responsive"><table class="table table-hover align-middle data" id="scoreOverviewTable">
+<thead><tr><th>Class</th><th>Subject</th><th>Teacher</th><th>Scores in</th><th>Average</th><th>Result status</th><th></th></tr></thead>
+<tbody>{% for r in rows %}<tr>
+  <td><strong>{{ r.class_name }}</strong></td><td>{{ r.subject_name }}</td><td>{{ r.teacher_name or '— not assigned —' }}</td>
+  <td>{{ r.done }}/{{ r.students }} <span class="badge {{ 'badge-green' if r.status == 'complete' else 'badge-blue' if r.status == 'partial' else 'badge-red' }}">{{ r.pct }}%</span></td>
+  <td>{{ (r.avg ~ '%') if r.avg is not none else '—' }}</td><td>{{ r.state or '—' }}</td>
+  <td><a href="{{ url_for('score_entry', class_id=r.class_id, subject_id=r.subject_id) }}">{{ 'Enter / manage scores' if r.can_edit else 'View scores' }}</a></td></tr>
+{% else %}<tr><td colspan="7" class="muted">No class and subject matches this filter.</td></tr>{% endfor %}</tbody></table></div></div>
+{% endblock %}

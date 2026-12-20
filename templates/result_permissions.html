@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Result workflow permissions{% endblock %}
+{% block content %}
+<h1>Result workflow permissions</h1>
+<p class="muted">Publication is never granted by a job title. Tick exactly who may submit, review, approve, publish and reopen results. Changes apply immediately and are audited.</p>
+<p class="muted"><b>Download / print results:</b> the School Admin, Principal and Vice Principal always can. Tick it only for other key office holders (for example the Exam Officer or a Sub-Admin). Teachers cannot download or print results, broadsheets or result reports, and this box is locked for them.</p>
+<p class="muted"><b>Edit Admission / Register Nos.:</b> tick this for a Class Teacher to let them correct their own class's Admission / Register Nos. in My Class Register. Untick it to take the permission away at once. A number must stay unique within the class; the same number may be used in different classes. Only staff assigned as a Class Teacher can be ticked.</p>
+<form method="POST"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+<div class="card" style="overflow-x:auto"><table class="table table-hover align-middle">
+<tr><th>Staff</th>{% for key, label in perms.items() %}<th>{{ label }}</th>{% endfor %}</tr>
+{% for u in staff %}<tr><td><strong>{{ u.name }}</strong><br><small>{{ u.rbac_role or u.role }}</small></td>
+{% for key in perms %}<td style="text-align:center">{% if key in register_keys and u.id not in class_teacher_ids %}<span class="muted" title="Not assigned as a Class Teacher">&mdash;</span>{% elif key in download_keys and locks.get(u.id) == 'always' %}<span class="badge badge-green" title="Always allowed">Always</span>{% elif key in download_keys and locks.get(u.id) == 'never' %}<span class="muted" title="Teachers cannot download results">&mdash;</span>{% else %}<input type="checkbox" name="p_{{ u.id }}_{{ key }}" {% if grants.get((u.id, key)) %}checked{% endif %} class="form-check-input">{% endif %}</td>{% endfor %}</tr>{% endfor %}
+</table></div>
+<button class="btn btn-primary" type="submit">Save permissions</button></form>
+{% endblock %}

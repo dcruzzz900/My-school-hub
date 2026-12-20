@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}Download not permitted{% endblock %}
+{% block content %}
+<div class="card" style="max-width:640px;margin:2rem auto;padding:1.5rem" role="alert">
+  <h1 style="font-size:1.4rem;margin-top:0">This download is not available to your account</h1>
+  <p>{{ message }}</p>
+  <p class="muted">If you need a copy of a result, please ask the School Admin, Principal or Vice Principal.</p>
+  <a class="btn btn-primary" href="{{ url_for('dashboard') }}">Back to dashboard</a>
+</div>
+{% endblock %}
