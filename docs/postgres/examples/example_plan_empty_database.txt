@@ -1,0 +1,21 @@
+My School Hub - PostgreSQL provisioning report
+================================================
+result        : PLAN (exit 0; committed=False)
+mode          : plan   environment: disposable
+target        : ep-example-123.eu-west-2.aws.neon.tech:5432  database=neondb  schema=public  pooled_host=False
+started       : 2026-12-01T01:02:04+00:00
+finished      : 2026-12-01T01:02:04.681868+00:00
+registry      : 88 migrations (100-187)
+
+Pre-flight
+  state=empty  server=18.7 (fake)
+  applied=0  pending=88  relations=0  functions=0
+
+Decision: bootstrap - initialise an empty database: baseline, 88 migrations, SQL files
+  plan: would apply 88 migration(s); read-only: nothing was changed
+
+Stages
+  [PASS] connect                  0.00s  database 'neondb'
+  [PASS] preflight                0.00s  state=empty action=bootstrap
+
+No credentials are included in this report.

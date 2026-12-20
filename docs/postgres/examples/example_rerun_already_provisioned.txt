@@ -1,0 +1,30 @@
+My School Hub - PostgreSQL provisioning report
+================================================
+result        : ALREADY_PROVISIONED (exit 0; committed=False)
+mode          : apply   environment: disposable
+target        : ep-example-123.eu-west-2.aws.neon.tech:5432  database=neondb  schema=public  pooled_host=False
+started       : 2026-12-01T01:02:04+00:00
+finished      : 2026-12-01T01:02:04.699826+00:00
+registry      : 88 migrations (100-187)
+
+Pre-flight
+  state=tracked  server=18.7 (fake)
+  applied=88  pending=0  relations=90  functions=1
+  unexpected objects (names only): {'relations': ['schools', 't100', 't101', 't102', 't103', 't104', 't105', 't106', 't107', 't108', 't109', 't110', 't111', 't112', 't113', 't114', 't115', 't116', 't117', 't118', 't119', 't120', 't121', 't122', 't123'], 'functions': ['trg_stamp'], 'relation_total': 89, 'function_total': 1}
+
+Decision: noop - already provisioned; nothing to apply
+
+Stages
+  [PASS] connect                  0.00s  database 'neondb'
+  [PASS] lock                     0.00s  advisory lock 731113001 held until commit/rollback
+  [PASS] preflight                0.00s  state=tracked action=noop
+  [PASS] validate                 0.01s  3/3 checks passed
+
+Migrations applied now: 0  already applied: 88
+
+Validation: PASS
+  [PASS] migration tracking matches the registry
+  [PASS] required tables and columns exist
+  [PASS] catalog parity with the effective schema snapshot  {'ERROR': 0, 'WARN': 5, 'INFO': 11}
+
+No credentials are included in this report.

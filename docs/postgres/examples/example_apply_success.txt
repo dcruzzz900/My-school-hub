@@ -1,0 +1,34 @@
+My School Hub - PostgreSQL provisioning report
+================================================
+result        : SUCCESS (exit 0; committed=True)
+mode          : apply   environment: disposable
+target        : ep-example-123.eu-west-2.aws.neon.tech:5432  database=neondb  schema=public  pooled_host=False
+started       : 2026-12-01T01:02:04+00:00
+finished      : 2026-12-01T01:02:04.690068+00:00
+registry      : 88 migrations (100-187)
+
+Pre-flight
+  state=empty  server=18.7 (fake)
+  applied=0  pending=88  relations=0  functions=0
+
+Decision: bootstrap - initialise an empty database: baseline, 88 migrations, SQL files
+
+Stages
+  [PASS] connect                  0.00s  database 'neondb'
+  [PASS] lock                     0.00s  advisory lock 731113001 held until commit/rollback
+  [PASS] preflight                0.00s  state=empty action=bootstrap
+  [PASS] baseline                 0.00s  base.sql
+  [PASS] migrate                  0.00s  applied 88 of 88
+  [PASS] sql_files                0.00s  1 files
+  [PASS] validate                 0.00s  3/3 checks passed
+  [PASS] commit                   0.00s  committed
+  [PASS] post_commit_verify       0.00s  88 migrations recorded
+
+Migrations applied now: 88  already applied: 0
+
+Validation: PASS
+  [PASS] migration tracking matches the registry
+  [PASS] required tables and columns exist
+  [PASS] catalog parity with the effective schema snapshot  {'ERROR': 0, 'WARN': 5, 'INFO': 11}
+
+No credentials are included in this report.

@@ -1,0 +1,23 @@
+My School Hub - PostgreSQL provisioning report
+================================================
+result        : REFUSED (exit 3; committed=False)
+mode          : apply   environment: disposable
+target        : ep-example-123.eu-west-2.aws.neon.tech:5432  database=neondb  schema=public  pooled_host=False
+started       : 2026-12-01T01:02:04+00:00
+finished      : 2026-12-01T01:02:04.700329+00:00
+registry      : 88 migrations (100-187)
+
+Pre-flight
+  state=unexpected_objects  server=18.7 (fake)
+  applied=0  pending=88  relations=1  functions=0
+  PROBLEM: the schema 'public' already holds 1 table(s)/view(s) and 0 function(s) but no app_schema_migrations: it was not provisioned by this tool, so it will not be touched
+  unexpected objects (names only): {'relations': ['students'], 'functions': [], 'relation_total': 1, 'function_total': 0}
+
+Decision: refuse - the schema 'public' already holds 1 table(s)/view(s) and 0 function(s) but no app_schema_migrations: it was not provisioned by this tool, so it will not be touched
+
+Stages
+  [PASS] connect                  0.00s  database 'neondb'
+  [PASS] lock                     0.00s  advisory lock 731113001 held until commit/rollback
+  [FAIL] preflight                0.00s  state=unexpected_objects action=refuse
+
+No credentials are included in this report.
