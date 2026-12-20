@@ -1,0 +1,44 @@
+{% extends "base.html" %}{% from "partials/sn.html" import sn_th, sn_td %}{% set result_print_blocked = not result_downloads_allowed() %}
+{% block title %}Terminal Results{% endblock %}
+{% block content %}
+<h1>Terminal Results — {{ class_row.name }}</h1>
+{% if review_info and review_info.status != 'draft' %}
+<div class="card" style="border-left:5px solid #1f6feb;margin:0 0 1rem;padding:.8rem 1rem">
+  <b>{{ review_info.label }}</b>{% if review_info.submitter %} — submitted by <b>{{ review_info.submitter }}</b>{% if review_info.submitted_at %} on {{ review_info.submitted_at[:16] }}{% endif %}{% endif %}.
+  Open any student below to check the submitted result, then go back to <a href="{{ url_for('result_workflow', term_id=term.id) }}">Result Workflow</a> to approve it or return it for correction.
+</div>
+{% endif %}
+
+<form data-no-hub method="GET" style="margin-bottom:1rem; display:inline-block;">
+    <label style="display:inline; font-weight:normal;">Term:</label>
+    <select name="term_id" onchange="this.form.submit()" style="width:auto; display:inline-block;" class="form-select">
+        {% for t in all_terms %}
+        <option value="{{ t.id }}" {% if t.id == term.id %}selected{% endif %}>{{ t.session_name }} — {{ t.name }}{% if t.is_active %} (active){% endif %}</option>
+        {% endfor %}
+    </select>
+</form>
+{% if (not pub_state or pub_state.published) and result_downloads_allowed() %}<a class="btn btn-primary" href="{{ url_for('class_results_pdf', class_id=class_row.id, term_id=term.id) }}">⬇ Download All Results as One PDF</a> <a class="btn" href="{{ url_for('class_results_pdf', class_id=class_row.id, term_id=term.id, background=1) }}" title="For big classes: prepare the PDF in the background and download it when ready">Prepare in background</a>{% elif pub_state and not pub_state.published %}<span class="badge">{{ pub_state.label }} — preview only; PDF unlocks after publication</span>{% endif %}
+
+<div class="card">
+    <div class="no-print" style="display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;margin-bottom:.6rem">
+        <input class="form-control" type="search" placeholder="Search by name or admission no...." aria-label="Search students" data-filter-table="#resultsTable" style="max-width:20rem">
+        <span class="muted"><span data-filter-count="#resultsTable">{{ students|length }}</span> of {{ students|length }} students</span>
+        <button class="btn btn-sm" type="button" onclick="window.print()">🖨 Print list</button>
+    </div>
+    <div class="table-responsive"><table id="resultsTable" class="table table-hover align-middle" data-sn-table>
+        <thead><tr>{{ sn_th() }}<th data-sort>Admission No. / Register No.</th><th data-sort>Name</th><th class="no-print">Action</th></tr></thead>
+        <tbody>
+        {% for s in students %}
+        <tr data-sn-row>
+            {{ sn_td(s.sn) }}
+            <td>{{ s.admission_no }}</td>
+            <td>{{ student_full_name(s) }}</td>
+            <td class="no-print"><a class="btn btn-primary btn-sm" href="{{ url_for('result', student_id=s.id, term_id=term.id) }}">View Result</a></td>
+        </tr>
+        {% else %}<tr data-empty-row><td colspan="4" class="muted">No active students in this class.</td></tr>
+        {% endfor %}
+        </tbody>
+    </table></div>
+</div>
+{% block extra_scripts %}<script src="{{ url_for('static', filename='js/table-filter.js') }}"></script><script src="{{ url_for('static', filename='js/serial-number.js') }}"></script>{% endblock %}
+{% endblock %}

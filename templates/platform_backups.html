@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}Database Backups{% endblock %}
+{% block content %}
+<div class="dashboard-header"><div><h1>Database Backups</h1><p class="badge">Super Admin only · verified SQLite snapshots · off-site copies on Cloudflare R2</p></div></div>
+
+{% if bk.current %}
+<div class="card" style="border-left:4px solid #0d6efd"><h3>{{ 'Restore' if bk.current.op == 'restore' else 'Backup' }} in progress…</h3>
+<p>Step: <b>{{ bk.current.step or 'working' }}</b>{% if bk.current.name %} · {{ bk.current.name }}{% endif %}. This page refreshes by itself.</p></div>
+{% endif %}
+{% if bk.last_restore and bk.last_restore.finished_at %}
+<div class="card" style="border-left:4px solid {{ '#198754' if bk.last_restore.ok else '#dc3545' }}"><h3>Last restore: {{ 'succeeded' if bk.last_restore.ok else ('rolled back' if bk.last_restore.rolled_back else 'did not complete') }}</h3>
+<p>{{ bk.last_restore.name }} · {{ bk.last_restore.finished_at }} · {{ bk.last_restore.message }}{% if bk.last_restore.safety_backup %} Safety copy: <code>{{ bk.last_restore.safety_backup }}</code>.{% endif %}</p></div>
+{% endif %}
+
+<div class="card"><h3>Status</h3>
+<table class="table align-middle"><tr><th style="width:14em">Daily scheduler</th><td>{{ '✅' if bk.scheduler.ok else '⚠️' }} {{ bk.scheduler.text }}</td></tr>
+<tr><th>Last successful backup</th><td>{% if bk.last_success %}✅ {{ bk.last_success_when }} · {{ bk.last_success.name }}{% else %}None yet{% endif %}</td></tr>
+<tr><th>Last failure</th><td>{% if bk.last_failure %}❌ {{ bk.last_failure_when }} · step “{{ bk.last_failure.stage }}” · {{ bk.last_failure.message }}{% else %}None{% endif %}</td></tr>
+<tr><th>Off-site storage (R2)</th><td>{% if bk.remote_configured %}✅ Bucket <code>{{ bk.bucket }}</code>, folder <code>{{ bk.prefix }}</code>{% if bk.remote_error %}<br>❌ Cannot read the bucket right now: {{ bk.remote_error }}{% endif %}{% else %}⚠️ Not configured: backups exist only on the server disk. Set the <code>BACKUP_R2_*</code> variables.{% endif %}</td></tr>
+<tr><th>Retention</th><td>{{ bk.daily_keep }} daily + {{ bk.monthly_keep }} monthly{% if bk.remote_configured %} in R2; the newest {{ bk.local_keep }} are also kept on the server disk{% endif %}. Free disk space: {{ bk.free_label }}.</td></tr></table>
+<div style="display:flex;gap:8px;flex-wrap:wrap">
+<form method="post" action="{{ url_for('platform_backup_create') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-primary" type="submit" {{ 'disabled' if bk.current }}>Back up now</button></form>
+{% if bk.remote_configured %}<form method="post" action="{{ url_for('backup_routes.test_r2') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn" type="submit">Test R2 connection</button></form>{% endif %}
+</div></div>
+
+<div class="card"><h3>Backups</h3>
+{% if bk.backups %}<div style="overflow-x:auto"><table class="table table-hover align-middle"><tr><th>Date</th><th>File</th><th>Size</th><th>Status</th><th>Stored in</th><th>SHA-256</th><th>Action</th></tr>
+{% for b in bk.backups %}<tr><td>{{ b.when }}</td><td><code>{{ b.name }}</code></td><td>{{ b.size_label }}</td>
+<td><span style="color:{{ {'ok':'#198754','warn':'#b58105','bad':'#dc3545','muted':'#6c757d'}[b.tone] }}">{{ b.status_label }}</span>{% if b.upload_error %}<br><small>{{ b.upload_error }}</small>{% endif %}</td>
+<td>{{ b.where }}</td><td><code>{{ b.sha_short or '-' }}</code></td>
+<td style="white-space:nowrap"><a class="btn btn-primary" href="{{ url_for('backup_routes.restore_confirm', name=b.name) }}">Restore…</a>{% if b.local %} <a class="btn" href="{{ url_for('backup_routes.download', name=b.name) }}">Download</a>{% endif %}</td></tr>{% endfor %}
+</table></div>{% else %}<p>No backups yet. Press “Back up now”, or wait for the first daily backup.</p>{% endif %}</div>
+
+<div class="card"><h3>Recent backup and restore runs</h3>
+{% if bk.runs %}<div style="overflow-x:auto"><table class="table table-hover align-middle"><tr><th>When</th><th>What</th><th>Result</th><th>By</th></tr>
+{% for r in bk.runs %}<tr><td>{{ r.when }}</td><td>{{ 'Restore' if r.kind == 'restore' else (r.kind or 'backup')|capitalize }}{% if r.name %} · <code>{{ r.name }}</code>{% endif %}</td>
+<td>{{ '✅ OK' if r.ok else '❌ ' ~ (r.stage or 'failed') ~ ': ' ~ (r.message or '') }}</td><td>{{ r.actor or '' }}</td></tr>{% endfor %}</table></div>{% else %}<p>Nothing has run yet.</p>{% endif %}</div>
+
+<div class="card"><h3>Restore Safety</h3><details class="hlp"><summary class="hlp-t">How restoring works</summary><p class="muted hlp-b">Restoring a production database replaces the data of <b>every school</b> with the data in the chosen backup, so it needs your password and the word RESTORE. Before anything is replaced the backup is checked (checksum, size, integrity, schema), a safety copy of the current data is taken, writes are paused for a few seconds, the backup is applied atomically, and the result is checked again. If any step fails the safety copy is put back automatically. Uploaded files (logos, photos, signatures) are not part of the database and are not changed. The full procedure, including recovery when the site cannot start, is in <code>docs/BACKUP_AND_RECOVERY.md</code>.</p></details></div>
+
+{% if legacy %}<div class="card"><h3>Older local backups</h3><p class="muted">Made by the previous backup tool (<code>school-*.db</code>). They stay available for download.</p>
+<div style="overflow-x:auto"><table class="table table-hover align-middle"><tr><th>Backup</th><th>Size</th><th>Schools</th><th>Integrity</th><th>Action</th></tr>
+{% for b in legacy %}<tr><td>{{ b.name }}</td><td>{{ (b.size / 1024)|round(0) }} KB</td><td>{{ b.schools }}</td><td>{{ b.status }}</td><td>{% if b.status == 'OK' %}<a class="btn btn-primary" href="{{ url_for('platform_backup_download', name=b.name) }}">Download</a>{% endif %}</td></tr>{% endfor %}</table></div></div>{% endif %}
+{% endblock %}
+{% block extra_scripts %}{% if bk.current %}<script>setTimeout(function(){location.reload()},4000)</script>{% endif %}{% endblock %}

@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Preparing PDF{% endblock %}
+{% block content %}
+<h1>Preparing your PDF</h1>
+<div class="card" style="max-width:640px;padding:1.2rem 1.4rem" id="pdf-job" data-status-url="{{ url_for('pdf_job_status', job_id=job.id) }}" data-download-url="{{ url_for('pdf_job_download', job_id=job.id) }}">
+  <p style="margin:0 0 .4rem"><strong>{{ job.filename }}</strong></p>
+  <p id="pdf-job-message" style="margin:0 0 .8rem">Your document is being prepared in the background. You can keep this page open or come back to it later &mdash; nothing is lost if you leave.</p>
+  <p id="pdf-job-actions" style="margin:0">
+    <a class="btn btn-primary" id="pdf-job-download" href="{{ url_for('pdf_job_download', job_id=job.id) }}" style="display:none">&#11015; Download PDF</a>
+    <a class="btn" id="pdf-job-back" href="{{ back_url or url_for('dashboard') }}">Back</a>
+  </p>
+</div>
+<script>
+(function(){
+  var box=document.getElementById('pdf-job'); if(!box) return;
+  var msg=document.getElementById('pdf-job-message'), dl=document.getElementById('pdf-job-download');
+  var delay=1500, tries=0;
+  function show(text){ msg.textContent=text; }
+  function poll(){
+    tries++;
+    fetch(box.dataset.statusUrl,{credentials:'same-origin',headers:{'Accept':'application/json'},cache:'no-store'})
+      .then(function(r){ if(!r.ok) throw new Error(r.status); return r.json(); })
+      .then(function(j){
+        if(j.status==='done'){ show('Your PDF is ready.'); dl.style.display='inline-block'; window.location.href=box.dataset.downloadUrl; return; }
+        if(j.status==='failed'){ show(j.error||'The PDF could not be prepared. Please go back and try again.'); return; }
+        show(j.status==='running' ? 'Rendering the pages\u2026' : 'Waiting for its turn\u2026');
+        delay=Math.min(5000, delay+500); setTimeout(poll, delay);
+      })
+      .catch(function(){ if(tries<60){ show('Checking again\u2026'); setTimeout(poll, 4000);} else { show('Lost contact with the server. Reload this page to check again.'); } });
+  }
+  setTimeout(poll, delay);
+})();
+</script>
+{% endblock %}

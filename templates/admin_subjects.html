@@ -1,0 +1,29 @@
+{% extends "base.html" %}{% set v106_page = true %}
+{% block title %}Subjects{% endblock %}
+{% block content %}
+<div class="page-header">
+  <div><h2><span class="ni">▦</span> Subjects</h2><p>{{ subjects|length }} subject{{ '' if subjects|length == 1 else 's' }} in the curriculum</p></div>
+  <div class="page-actions"><button type="button" class="btn btn-primary" data-toggle-form="#add-subject" aria-expanded="false" aria-controls="add-subject">+ Add Subject</button></div>
+</div>
+<div class="filters"><div class="search-box"><input class="form-control" type="search" placeholder="Search subjects..." aria-label="Search subjects" data-filter-table="#subjectTable"></div></div>
+<div class="card table-wrap">
+  <table class="data" id="subjectTable"><caption>Subject List</caption>
+    <thead><tr><th>Subject</th><th>Assigned Teachers</th><th>Classes</th><th>Actions</th></tr></thead>
+    <tbody>
+      {% for s in subjects %}<tr>
+        <td><strong>{{ s.name }}</strong></td><td>{{ s.teacher_count }}</td><td>{{ s.class_count }}</td>
+        <td><a href="{{ url_for('admin_class_subjects') }}">Assign</a> ·
+          <form method="POST" action="{{ url_for('delete_subject', subject_id=s.id) }}" style="display:inline" onsubmit="return confirm('Delete subject {{ s.name }}? This only works if it is not assigned to any class.');"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-sm" type="submit" style="background:#b3261e;color:#fff">Delete</button></form></td>
+      </tr>{% else %}<tr data-empty-row><td colspan="4" style="color:var(--mut)">No subjects yet — add your first subject below.</td></tr>{% endfor %}
+    </tbody>
+  </table>
+</div>
+<div class="card" id="add-subject" data-collapsible hidden style="margin-top:16px">
+  <div class="panel-header"><h3>Add a Subject</h3><button type="button" class="btn btn-outline btn-sm form-close" data-toggle-form="#add-subject" aria-controls="add-subject">Close</button></div>
+  <form method="POST" style="padding:0 16px 16px"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div class="form-group"><label>Subject name (e.g. Mathematics)</label><input type="text" name="name" required class="form-control"></div>
+    <button class="btn btn-primary" type="submit">Add Subject</button>
+  </form>
+</div>
+{% endblock %}
+{% block extra_scripts %}<script src="{{ url_for('static', filename='js/table-filter.js') }}"></script><script src="{{ url_for('static', filename='js/toggle-form.js') }}"></script>{% endblock %}

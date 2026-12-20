@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Restore a backup{% endblock %}
+{% block content %}
+<div class="dashboard-header"><div><h1>Restore a backup</h1><p class="badge">Super Admin only · replaces the data of every school</p></div></div>
+<div class="card" style="border-left:4px solid #dc3545">
+<h3>You are about to restore</h3>
+<p><code>{{ name }}</code> · taken {{ when }} · from {{ 'the server disk' if source == 'local' else 'Cloudflare R2' }}{% if kind == 'pre-restore' %} · a safety copy made before an earlier restore{% endif %}</p>
+{% if preview %}{% if preview.ok %}<p>✅ Checked just now: the file is intact and matches its recorded checksum (<code>{{ preview.sha }}…</code>). It holds {{ preview.counts.get('schools', 0) }} school(s), {{ preview.counts.get('users', 0) }} staff account(s), {{ preview.counts.get('students', 0) }} student(s) in {{ preview.tables }} tables.</p>
+{% else %}<p style="color:#dc3545">❌ This backup failed its checks and cannot be restored:</p><ul>{% for p in preview.problems %}<li>{{ p }}</li>{% endfor %}</ul>{% endif %}
+{% else %}<p class="muted">This backup is in R2. It will be downloaded and fully checked (checksum, size, integrity, schema) before anything is replaced.</p>{% endif %}
+<ul><li><b>Everything entered after {{ when }} is lost</b> (results, attendance, payments, new students) for all schools.</li>
+<li>A safety copy of the current data is taken first, and put back automatically if the restore fails.</li>
+<li>Writes pause for a few seconds; people may see a “back in a minute” page.</li>
+<li>Staff may need to sign in again; offline devices will re-send their queued work when they reconnect.</li></ul>
+{% if not preview or preview.ok %}
+<form method="post" action="{{ url_for('backup_routes.restore_run') }}" autocomplete="off">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="name" value="{{ name }}"><input type="hidden" name="source" value="{{ source }}">
+<label style="display:block;margin:8px 0"><input type="checkbox" name="understand" value="1"> I understand this replaces the current data of all schools.</label>
+<label style="display:block;margin:8px 0">Type <b>{{ confirm_word }}</b> to confirm<input class="form-control" name="confirm_word" required></label>
+<label style="display:block;margin:8px 0">Your password<input class="form-control" type="password" name="password" required autocomplete="current-password"></label>
+<button class="btn btn-primary" type="submit" style="background:#dc3545;border-color:#dc3545">Restore this backup</button> <a class="btn" href="{{ url_for('platform_backups') }}">Cancel</a>
+</form>{% else %}<a class="btn" href="{{ url_for('platform_backups') }}">Back</a>{% endif %}
+</div>
+{% endblock %}

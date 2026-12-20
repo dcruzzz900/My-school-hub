@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}My Class{% endblock %}
+{% block content %}
+<h1>My Classes</h1>
+<p style="color:#666; font-size:0.9rem;">These are the classes assigned to you. Open a class register, take roll call, or go straight to the scores of a subject you teach.</p>
+<div class="card">
+    <div class="table-responsive"><table class="table table-hover align-middle">
+        <tr><th>Class</th><th>Your role</th><th>Actions</th></tr>
+        {% for c in classes %}
+        <tr>
+            <td>{{ c.name }}{% if c.category %} <span class="badge">{{ c.category }}</span>{% endif %}</td>
+            <td>{% if c.is_form %}Form Teacher{% endif %}{% if c.is_form and c.subjects %} · {% endif %}{% if c.subjects %}{{ c.subjects|map(attribute='name')|join(', ') }}{% endif %}</td>
+            <td>
+                {% if c.is_form %}
+                <a class="btn btn-primary btn-sm" href="{{ url_for('my_class_roster', class_id=c.id) }}">Manage Register</a>
+                <a class="btn btn-primary btn-sm" href="{{ url_for('roll_call', class_id=c.id) }}">Take Roll Call</a>
+                {% endif %}
+                {% for s in c.subjects %}<a class="btn btn-sm" href="{{ url_for('score_entry', class_id=c.id, subject_id=s.id) }}">Enter {{ s.name }} scores</a> {% endfor %}
+            </td>
+        </tr>
+        {% endfor %}
+    </table></div>
+</div>
+{% endblock %}

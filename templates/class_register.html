@@ -1,0 +1,18 @@
+{% extends "base.html" %}{% from "partials/sn.html" import sn_th, sn_td %}
+{% block title %}Class register{% endblock %}
+{% block content %}
+<h1>Class register — {{ cls.name }}</h1><p class="muted">Register numbers must be unique within the class.</p>
+<div class="no-print" style="display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;margin:.6rem 0">
+  <input class="form-control" type="search" placeholder="Search by name or admission no...." aria-label="Search students" data-filter-table="#registerTable" style="max-width:20rem">
+  <span class="muted"><span data-filter-count="#registerTable">{{ students|length }}</span> of {{ students|length }} students</span>
+  <a class="btn btn-sm" href="{{ url_for('class_register_export', class_id=cls.id, format='csv') }}">⬇ CSV</a>
+  <a class="btn btn-sm" href="{{ url_for('class_register_export', class_id=cls.id, format='xlsx') }}">⬇ Excel</a>
+  <a class="btn btn-sm" href="{{ url_for('class_register_export', class_id=cls.id, format='pdf') }}">⬇ PDF</a>
+  <button class="btn btn-sm" type="button" onclick="window.print()">🖨 Print</button>
+</div>
+<form method="POST"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><div class="card"><div class="table-responsive"><table id="registerTable" class="table table-hover align-middle" data-sn-table>
+<thead><tr>{{ sn_th() }}<th data-sort>Admission No.</th><th data-sort>Student</th><th>Status</th><th>Register No.</th></tr></thead><tbody>
+{% for s in students %}<tr data-sn-row>{{ sn_td(s.sn) }}<td>{{ s.admission_no }}</td><td>{{ student_full_name(s) }}</td><td>{{ s.status|status_badge }}</td><td data-sort-value="{{ s.register_no or '' }}"><input name="reg_{{ s.id }}" value="{{ s.register_no or '' }}" maxlength="12" style="width:6rem" class="form-control"></td></tr>{% else %}<tr data-empty-row><td colspan="5" class="muted">No active students.</td></tr>{% endfor %}</tbody></table></div></div>
+<button class="btn btn-primary" type="submit">Save register numbers</button> <a class="btn btn-secondary" href="{{ url_for('roll_call', class_id=cls.id) }}">Take attendance</a></form>
+{% endblock %}
+{% block extra_scripts %}<script src="{{ url_for('static', filename='js/table-filter.js') }}"></script><script src="{{ url_for('static', filename='js/serial-number.js') }}"></script>{% endblock %}
