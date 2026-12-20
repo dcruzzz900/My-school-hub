@@ -1,0 +1,8 @@
+instance/
+school-data/
+*.db
+*.db-wal
+*.db-shm
+__pycache__/
+.pytest_cache/
+secret_key.txt

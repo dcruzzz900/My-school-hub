@@ -1,0 +1,14 @@
+# Cloudflare R2 file storage (V149). Never commit real values; enter them in the Render dashboard.
+STORAGE_BACKEND=r2
+R2_ACCOUNT_ID=your_cloudflare_account_id
+R2_ACCESS_KEY_ID=CHANGE_ME
+R2_SECRET_ACCESS_KEY=CHANGE_ME
+R2_BUCKET=school-result-files
+# Optional: keeps staging and production apart inside one bucket
+R2_KEY_PREFIX=prod
+# Optional: EU jurisdiction buckets use https://<account>.eu.r2.cloudflarestorage.com
+# R2_ENDPOINT_URL=
+# Small-object cache per worker, seconds (0 = off)
+R2_CACHE_SECONDS=30
+# 1 only while migrating: also read the old local folders
+STORAGE_LOCAL_FALLBACK=0

@@ -1,0 +1,1972 @@
+From 175cbcc9f87fb679ca92b6f2dda62593f875d9cf Mon Sep 17 00:00:00 2001
+From: My School Hub <dev@myschoolhub.invalid>
+Date: Wed, 2 Dec 2026 01:53:24 +0000
+Subject: [PATCH 5/5] SQLite: WAL, busy_timeout, lock retry, indexes, atomic
+ backups and background PDFs
+
+sqlite_ops.py (SQLite mode only)
+- WAL on by default (off on PythonAnywhere; SQLITE_WAL=0/1 overrides), busy_timeout 30 s
+  (SQLITE_BUSY_TIMEOUT_MS, clamped), synchronous=NORMAL in WAL, capped -wal file, memory temp store
+- retry_on_lock: bounded, jittered retry for "database is locked" on six write routes that are safe
+  to repeat (score entry + row API, roll call, staff attendance, check-in/out, sync report);
+  a lock that survives answers 503 + Retry-After instead of 500 (the offline sync client retries 5xx)
+- safe_backup: paged online backup -> .partial -> integrity check -> fsync -> atomic rename; never
+  overwrites, refuses a missing source database; shared by backup_db.py, local_backup.py and the
+  pre-migration snapshot
+
+db.py / app.py
+- 11 indexes for student/class/subject/session lookups found with EXPLAIN QUERY PLAN over every query
+  (full scans of terms 12->1, score_history 4->0, class_subjects 2->0, students 2->0, scores/classes ->0);
+  created idempotently at start-up, deliberately not a migration step so the verified PostgreSQL
+  migration set is untouched
+- short transactions: the billing e-mail job and school activation now commit before the SMTP call
+
+pdf_jobs.py + "Prepare in background" buttons (opt-in ?background=1; downloads are unchanged)
+- whole-class result PDF and broadsheet render on a small worker pool, never holding a DB connection
+- file-backed job state, owner (school + user) checks, per-school queue limit, TTL, stale-job detection
+
+Tests: 33 unit tests, 66 end-to-end checks. docs/SQLITE_HARDENING.md
+---
+ app.py                                  | 128 +++++-
+ backup_db.py                            |  32 +-
+ db.py                                   |  99 +++--
+ docs/SQLITE_HARDENING.md                | 117 ++++++
+ local_backup.py                         |  34 +-
+ offline_sync.py                         |   2 +
+ pdf_jobs.py                             | 186 +++++++++
+ sqlite_ops.py                           | 233 +++++++++++
+ templates/broadsheet.html               |   2 +-
+ templates/class_results_list.html       |   2 +-
+ templates/pdf_job.html                  |  34 ++
+ tests/sqlite_hardening_scenarios.py     | 260 ++++++++++++
+ tests/test_sqlite_hardening.py          | 504 ++++++++++++++++++++++++
+ tests/test_sqlite_hardening_behavior.py |  11 +
+ 14 files changed, 1554 insertions(+), 90 deletions(-)
+ create mode 100644 docs/SQLITE_HARDENING.md
+ create mode 100644 pdf_jobs.py
+ create mode 100644 sqlite_ops.py
+ create mode 100644 templates/pdf_job.html
+ create mode 100644 tests/sqlite_hardening_scenarios.py
+ create mode 100644 tests/test_sqlite_hardening.py
+ create mode 100644 tests/test_sqlite_hardening_behavior.py
+
+diff --git a/app.py b/app.py
+index 4d14f4a..29a6959 100644
+--- a/app.py
++++ b/app.py
+@@ -163,6 +163,48 @@ def pdf_response(buf, download_name):
+     inline = request.args.get("inline") == "1"
+     return send_file(buf, mimetype="application/pdf", as_attachment=not inline, download_name=download_name)
+ 
++
++# ---------- background PDF generation (opt-in with ?background=1; the normal download routes are unchanged) ----------
++import pdf_jobs as _pdf_jobs
++_pdf_runtime = {}
++
++
++def _pdf_job_runtime():
++    """Lazily create the job store + worker pool (one per process)."""
++    if not _pdf_runtime:
++        env = os.environ
++        store = _pdf_jobs.PdfJobStore(
++            os.path.join(INSTANCE_DIR, "pdf_jobs"),
++            ttl_s=_pdf_jobs._int_env(env, "PDF_JOB_TTL_SECONDS", 24 * 3600, 60, 7 * 24 * 3600),
++            stale_s=_pdf_jobs._int_env(env, "PDF_JOB_STALE_SECONDS", 20 * 60, 60, 24 * 3600),
++            max_active_per_school=_pdf_jobs._int_env(env, "PDF_JOB_MAX_ACTIVE_PER_SCHOOL", 3, 1, 20))
++        _pdf_runtime["store"] = store
++        _pdf_runtime["runner"] = _pdf_jobs.PdfJobRunner(store, workers=_pdf_jobs._int_env(env, "PDF_JOB_WORKERS", 1, 1, 4))
++    return _pdf_runtime["store"], _pdf_runtime["runner"]
++
++
++def enqueue_pdf_job(kind, filename, render, back_url=None):
++    """Queue ``render`` (a zero-argument function that returns the PDF) and send the browser to the status page.
++
++    Call it AFTER the request's database connection is closed and everything the render needs has been loaded, so the
++    long render never holds a database transaction.  The caller's session is copied so the render sees the same
++    school/user (tenant isolation) as the request that started it."""
++    store, runner = _pdf_job_runtime()
++    snapshot = _session_for_pdf()
++    try:
++        job = store.create(kind=kind, school_id=current_school_id(), user_id=session.get("user_id"), filename=filename)
++    except _pdf_jobs.TooManyJobs as exc:
++        flash(f"{exc} Please wait for one to finish, then try again.", "error")
++        return redirect(back_url or request.referrer or url_for("dashboard"))
++
++    def in_app_context(fn):
++        with app.test_request_context("/"):
++            session.update(snapshot)
++            return fn()
++
++    runner.submit(job, render, context=in_app_context)
++    return redirect(url_for("pdf_job_page", job_id=job["id"], back=back_url) if back_url else url_for("pdf_job_page", job_id=job["id"]))
++
+ from email_utils import send_email, send_platform_email
+ from reports import build_csv, build_xlsx
+ from security_audit import run_security_audit
+@@ -383,6 +425,25 @@ def _internal_server_error(_error):
+     return "An internal server error occurred. Please try again.", 500
+ 
+ 
++import sqlite_ops
++
++
++@app.errorhandler(sqlite3.OperationalError)
++def _database_busy(error):
++    """SQLite 'database is locked' that survived busy_timeout and the retry wrapper: answer 503 + Retry-After instead of
++    a 500.  The offline sync client treats 5xx as 'retry later', so queued changes are kept and replayed.  Any other
++    OperationalError is re-raised unchanged (it is a real fault and still becomes the generic 500)."""
++    if not sqlite_ops.is_lock_error(error):
++        raise error
++    app.logger.warning("database busy on %s %s: %s", request.method, request.path, error)
++    message = "The system is busy saving other changes. Please try again in a moment."
++    wants_json = request.path.startswith("/api/") or request.is_json or request.accept_mimetypes.best == "application/json"
++    response = jsonify({"ok": False, "busy": True, "retry": True, "error": message}) if wants_json else app.make_response((message, 503))
++    response.status_code = 503
++    response.headers["Retry-After"] = "3"
++    return response
++
++
+ # ---------- Role & permission helpers ----------
+ ROLE_CATALOG = {
+     # Legacy label "Form Teacher" is normalized to the single current "Class Teacher / Form Teacher" role.
+@@ -6707,6 +6768,7 @@ STUDENT_ATTENDANCE_STATUSES = ("present", "absent", "late", "excused")
+ 
+ @app.route("/my-class/<int:class_id>/roll-call", methods=["GET", "POST"])
+ @login_required()
++@sqlite_ops.retry_on_lock
+ def roll_call(class_id):
+     conn = get_db()
+     class_row = _require_own_class(conn, class_id)
+@@ -7059,6 +7121,7 @@ def _score_boot(class_row, subject_row, config, students, existing, grade_bands,
+ 
+ @app.route("/scores/<int:class_id>/<int:subject_id>", methods=["GET", "POST"])
+ @login_required()
++@sqlite_ops.retry_on_lock
+ def score_entry(class_id, subject_id):
+     conn = get_db()
+     term = current_term(conn)
+@@ -7158,6 +7221,7 @@ def score_entry(class_id, subject_id):
+ 
+ @app.route("/api/scores/<int:class_id>/<int:subject_id>/row", methods=["POST"])
+ @login_required()
++@sqlite_ops.retry_on_lock
+ def api_score_row(class_id, subject_id):
+     """V106: save ONE student's score row from the React score-entry grid (JSON in, JSON out). It applies exactly the rules of the
+     form POST above - same permission scope, same assigned-teacher check, same result lock, same range validation, same
+@@ -7758,14 +7822,57 @@ def broadsheet_pdf(class_id):
+     school = get_school(conn, current_school_id())
+     logo_path = _stored_path(NS_LOGOS, school["logo_filename"]) if school else None
+     conn.close()
+-    buf = build_broadsheet_pdf(
+-        class_row, term, subjects, rows,
++    render_args = dict(
+         school_name=school["name"] if school else None,
+         logo_path=logo_path, student_full_name=student_full_name,
+         font_choice=school["pdf_font"] if school else "Helvetica",
+         use_ca3=_ca3_on(),
+     )
+-    return pdf_response(buf, f"broadsheet_{class_row['name']}_{term['name']}.pdf".replace(" ", "_"))
++    fname = f"broadsheet_{class_row['name']}_{term['name']}.pdf".replace(" ", "_")
++    if request.args.get("background") == "1":
++        return enqueue_pdf_job("broadsheet", fname, lambda: build_broadsheet_pdf(class_row, term, subjects, rows, **render_args),
++                               back_url=url_for("broadsheet", class_id=class_id, term_id=term["id"]))
++    buf = build_broadsheet_pdf(class_row, term, subjects, rows, **render_args)
++    return pdf_response(buf, fname)
++
++
++# ---- status / download of background PDF jobs (job state lives in pdf_jobs.py; ownership is checked on every request)
++def _owned_pdf_job(job_id):
++    store, _runner = _pdf_job_runtime()
++    return store.owned_by(job_id, current_school_id(), session.get("user_id"))
++
++
++@app.route("/pdf-jobs/<job_id>")
++@login_required()
++def pdf_job_page(job_id):
++    job = _owned_pdf_job(job_id)
++    if not job:
++        return "That PDF job was not found (it may have expired).", 404
++    back = request.args.get("back", "")
++    back = back if back.startswith("/") and not back.startswith("//") else None      # same-site paths only
++    return render_template("pdf_job.html", job=_pdf_jobs.public_view(job), back_url=back)
++
++
++@app.route("/pdf-jobs/<job_id>/status")
++@login_required()
++def pdf_job_status(job_id):
++    job = _owned_pdf_job(job_id)
++    if not job:
++        return jsonify({"ok": False, "error": "not found"}), 404
++    response = jsonify(_pdf_jobs.public_view(job))
++    response.headers["Cache-Control"] = "no-store"
++    return response
++
++
++@app.route("/pdf-jobs/<job_id>/download")
++@login_required()
++def pdf_job_download(job_id):
++    job = _owned_pdf_job(job_id)
++    store, _runner = _pdf_job_runtime()
++    path = store.pdf_path(job_id) if job else None
++    if not job or job["status"] != _pdf_jobs.DONE or not path or not os.path.exists(path):
++        return "That PDF is not ready or has expired.", 404
++    return send_file(path, mimetype="application/pdf", as_attachment=True, download_name=job["filename"])
+ 
+ 
+ @app.route("/cumulative/<int:class_id>")
+@@ -8880,14 +8987,18 @@ def class_results_pdf(class_id):
+ 
+     data_list = [build_result_data(conn, s["id"], term["id"]) for s in students]
+     conn.close()
+-    buf = build_class_results_pdf(
+-        data_list, term, school_name=school["name"] if school else None,
++    fname = f"all_results_{class_row['name']}_{term['name']}.pdf".replace(" ", "_")
++    render_args = dict(
++        school_name=school["name"] if school else None,
+         logo_path=logo_path, student_full_name=student_full_name,
+         font_choice=school["pdf_font"] if school else "Helvetica",
+         accent_color=school["result_accent_color"] if school and school["result_accent_color"] else "#0b2a6f",
+         name_align=school["name_align"] if school else None,
+     )
+-    fname = f"all_results_{class_row['name']}_{term['name']}.pdf".replace(" ", "_")
++    if request.args.get("background") == "1":
++        return enqueue_pdf_job("class_results", fname, lambda: build_class_results_pdf(data_list, term, **render_args),
++                               back_url=url_for("class_results_list", class_id=class_id, term_id=term["id"]))
++    buf = build_class_results_pdf(data_list, term, **render_args)
+     return send_file(buf, mimetype="application/pdf", as_attachment=True, download_name=fname)
+ 
+ 
+@@ -9105,6 +9216,7 @@ def download_material(material_id):
+ 
+ @app.route("/admin/staff-attendance", methods=["GET", "POST"])
+ @login_required("admin", "sub_admin")
++@sqlite_ops.retry_on_lock
+ def staff_attendance():
+     conn = get_db()
+     school_id = current_school_id()
+@@ -9264,6 +9376,7 @@ def report_staff_attendance(fmt=None):
+ 
+ @app.route("/staff-attendance/check-in", methods=["POST"])
+ @login_required()
++@sqlite_ops.retry_on_lock
+ def staff_attendance_check_in():
+     conn=get_db(); sid=current_school_id(); uid=session.get("user_id")
+     if session.get("role") not in ("admin","sub_admin","teacher"):
+@@ -9282,6 +9395,7 @@ def staff_attendance_check_in():
+ 
+ @app.route("/staff-attendance/check-out", methods=["POST"])
+ @login_required()
++@sqlite_ops.retry_on_lock
+ def staff_attendance_check_out():
+     conn=get_db(); sid=current_school_id(); uid=session.get("user_id")
+     if session.get("role") not in ("admin","sub_admin","teacher"):
+@@ -10530,6 +10644,7 @@ def _run_billing_email_notifications(conn, now=None):
+         else:
+             conn.execute("UPDATE billing_email_delivery SET recipient=?,subject=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (recipient,subject,row["id"]))
+ 
++        conn.commit()   # short transactions: release the write lock BEFORE the (slow) SMTP call; the 'pending' row is the retry record
+         ok, msg = send_platform_email(recipient, subject, message)
+         if ok:
+             conn.execute("UPDATE billing_email_delivery SET status='sent',attempt_count=attempt_count+1,last_error=NULL,sent_at=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (_iso_utc(now), row["id"]))
+@@ -12283,6 +12398,7 @@ def platform_approve_activation(school_id):
+     if not school or school['activation_status']!='pending': conn.close(); flash('School activation request is not pending.','error'); return redirect(url_for('platform_schools'))
+     code,expires=generate_activation_code(conn,school_id,created_by=session.get('platform_admin_name'))
+     conn.execute("UPDATE platform_activation_requests SET status='approved',approved_by=?,approved_at=CURRENT_TIMESTAMP,activation_code_delivery_status='pending' WHERE school_id=? AND status='pending'",(session.get('platform_admin_name'),school_id))
++    conn.commit()   # short transactions: commit the approval and release the write lock BEFORE the (slow) SMTP call
+     sent,msg=(False,'No registered email on file.')
+     if school['registered_email']: sent,msg=send_platform_email(school['registered_email'],f"School activation approved — {school['name']}",f"Your school activation has been approved.\n\nActivation code: {code}\nExpires: {format_dmy(expires)}\n\nEnter this code on the secure Activate School page. The code is single-use and must not be shared publicly.")
+     delivery='email' if sent else 'not_configured'; conn.execute("UPDATE platform_activation_requests SET activation_code_delivery_channel=?,activation_code_delivery_status=?,activation_code_sent_at=CURRENT_TIMESTAMP WHERE school_id=? AND status='approved'",(delivery,'sent' if sent else 'not_configured',school_id))
+diff --git a/backup_db.py b/backup_db.py
+index 1997415..b2de6a7 100644
+--- a/backup_db.py
++++ b/backup_db.py
+@@ -21,31 +21,33 @@ import db  # noqa: E402
+ 
+ 
+ def make_backup(dest_dir=None, keep=14):
++    import sqlite_ops
+     dest_dir = dest_dir or os.path.join(db.INSTANCE_DIR, "backups")
+     os.makedirs(dest_dir, exist_ok=True)
+     stamp = datetime.datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+     target = os.path.join(dest_dir, f"school-{stamp}.db")
+-    src = sqlite3.connect(db.DB_PATH, timeout=60)
+-    try:
+-        dst = sqlite3.connect(target)
++
++    def has_schools(path):
++        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+         try:
+-            src.backup(dst)                  # consistent snapshot, even while the site is busy
++            c.execute("SELECT COUNT(*) FROM schools").fetchone()
++        except sqlite3.Error as exc:
++            return f"no schools table: {exc}"
+         finally:
+-            dst.close()
+-    finally:
+-        src.close()
+-    check = sqlite3.connect(target)
++            c.close()
++        return None
++
++    try:
++        sqlite_ops.safe_backup(db.DB_PATH, target, check=has_schools)    # paged online backup, verified, atomic rename
++    except RuntimeError as exc:
++        raise SystemExit(f"Backup FAILED: {exc}")
++    check = sqlite3.connect(f"file:{target}?mode=ro", uri=True)
+     try:
+-        verdict = check.execute("PRAGMA integrity_check").fetchone()[0]
+         schools = check.execute("SELECT COUNT(*) FROM schools").fetchone()[0]
+     finally:
+         check.close()
+-    if verdict != "ok":
+-        os.remove(target)
+-        raise SystemExit(f"Backup FAILED its integrity check ({verdict}); it was discarded.")
+-    old = sorted(f for f in os.listdir(dest_dir) if f.startswith("school-") and f.endswith(".db"))
+-    for name in old[:-keep] if keep > 0 else []:
+-        os.remove(os.path.join(dest_dir, name))
++    sqlite_ops.remove_stale_partials(dest_dir)
++    sqlite_ops.prune_backups(dest_dir, "school-", ".db", keep)
+     return target, schools
+ 
+ 
+diff --git a/db.py b/db.py
+index 57bdc31..f4a4214 100644
+--- a/db.py
++++ b/db.py
+@@ -38,13 +38,14 @@ def format_dmy(value):
+ 
+ 
+ # Many devices sync at once (a whole staff room reconnecting on Monday morning), and SQLite
+-# lets only one connection write at a time. Two settings make that orderly instead of failing:
+-#   - busy_timeout: a writer WAITS (up to 30 s) for the lock instead of erroring after 5 s;
+-#   - WAL journal mode: readers no longer block the writer, and vice versa.
+-# WAL needs a normal local disk, so it is on when DATA_DIR is set (Railway volume, own server)
+-# and off by default otherwise (some shared hosts' file systems don't support it well).
+-#     SQLITE_WAL=1  force on      SQLITE_WAL=0  force off
+-_WAL = os.environ.get("SQLITE_WAL") == "1" or (os.environ.get("SQLITE_WAL") != "0" and bool(os.environ.get("DATA_DIR")))
++# lets only one connection write at a time.  sqlite_ops.configure_connection makes that orderly:
++#   - WAL journal mode (on by default; SQLITE_WAL=0 forces it off, and it stays off on PythonAnywhere whose
++#     network file system cannot provide WAL's shared memory): readers no longer block the writer and vice versa;
++#   - busy_timeout (default 30 s, SQLITE_BUSY_TIMEOUT_MS, clamped 1-120 s): a second writer WAITS instead of failing;
++#   - synchronous=NORMAL (safe in WAL), a capped -wal file, an in-memory temp store and a modest page cache.
++# Bounded retry for the one case waiting cannot fix is in sqlite_ops.retry_on_lock (used on the write routes).
++from sqlite_ops import configure_connection, wal_wanted as _wal_wanted
++_WAL = _wal_wanted()
+ 
+ 
+ def use_postgres():
+@@ -61,14 +62,7 @@ def get_db():
+         return PostgresConnectionAdapter()
+     conn = sqlite3.connect(DB_PATH, timeout=30)
+     conn.row_factory = sqlite3.Row
+-    conn.execute("PRAGMA busy_timeout = 30000")
+-    conn.execute("PRAGMA foreign_keys = OFF")
+-    if _WAL:
+-        try:
+-            conn.execute("PRAGMA journal_mode = WAL")
+-            conn.execute("PRAGMA synchronous = NORMAL")
+-        except sqlite3.Error:
+-            pass        # a file system that can't do WAL: carry on in the default mode
++    configure_connection(conn, wal=_WAL)
+     return conn
+ 
+ 
+@@ -1929,35 +1923,17 @@ def _pre_migration_backup():
+     """Create and integrity-check a SQLite snapshot before schema changes.
+ 
+     The snapshot lives beside the persistent database, so a Railway Volume keeps
+-    it across deployments.  No application data is modified by this function.
++    it across deployments.  It is written atomically (see sqlite_ops.safe_backup).
++    No application data is modified by this function.
+     """
+-    os.makedirs(_migration_backup_path(), exist_ok=True)
++    import sqlite_ops
++    folder = _migration_backup_path()
++    os.makedirs(folder, exist_ok=True)
+     stamp = _dt.datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+-    target = os.path.join(_migration_backup_path(), f"pre-migration-{stamp}.db")
+-    src = sqlite3.connect(DB_PATH, timeout=60)
+-    dst = sqlite3.connect(target, timeout=60)
+-    try:
+-        src.backup(dst)
+-    finally:
+-        dst.close()
+-        src.close()
+-    check = sqlite3.connect(target, timeout=30)
+-    try:
+-        verdict = check.execute("PRAGMA integrity_check").fetchone()[0]
+-        if verdict != "ok":
+-            raise RuntimeError(f"Pre-migration backup failed integrity check: {verdict}")
+-    finally:
+-        check.close()
+-    # Keep the latest 10 migration snapshots.
+-    backups = sorted(
+-        f for f in os.listdir(_migration_backup_path())
+-        if f.startswith("pre-migration-") and f.endswith(".db")
+-    )
+-    for old in backups[:-10]:
+-        try:
+-            os.remove(os.path.join(_migration_backup_path(), old))
+-        except OSError:
+-            pass
++    target = os.path.join(folder, f"pre-migration-{stamp}.db")
++    sqlite_ops.safe_backup(DB_PATH, target)
++    sqlite_ops.remove_stale_partials(folder)
++    sqlite_ops.prune_backups(folder, "pre-migration-", ".db", 10)     # keep the latest 10 migration snapshots
+     return target
+ 
+ 
+@@ -1995,6 +1971,7 @@ def _run_migrations_with_lock(conn):
+                 backup = _pre_migration_backup()
+                 os.environ["LAST_MIGRATION_BACKUP"] = backup
+             run_migrations(conn)
++            ensure_sqlite_performance_indexes(conn)
+         finally:
+             try:
+                 import fcntl
+@@ -2911,6 +2888,7 @@ def migration_050_parent_portal(conn):
+ STEPS.append(("parent_portal", migration_050_parent_portal))
+ 
+ STEPS.append(("registration_security_v52_finalize", migration_051_registration_security_spec))
++
+ STEPS.append(("auth_signup_audit_v52", migration_052_auth_signup_audit_spec))
+ 
+ 
+@@ -4462,3 +4440,40 @@ def migration_089_offline_sync_v113(conn):
+ 
+ 
+ STEPS.append(("offline_sync_v113", migration_089_offline_sync_v113))
++
++
++# Indexes found by running EXPLAIN QUERY PLAN over every query the application issues: each one below turns a
++# full-table scan (or an on-the-fly temporary index) into an index search for student / class / subject / session
++# lookups.  All are IF NOT EXISTS, touch no data, and are safe to re-run.
++SQLITE_PERFORMANCE_INDEXES = (
++    ("idx_terms_session_active", "terms", "session_id, is_active"),                      # terms of a session, active term
++    ("idx_sessions_school_active", "sessions", "school_id, is_active"),                  # the school's active session
++    ("idx_enrollments_session_class", "enrollments", "session_id, class_id"),            # class roster for a session
++    ("idx_scores_term_subject", "scores", "term_id, subject_id"),                        # score sheet / result per term+subject
++    ("idx_score_history_student", "score_history", "student_id, term_id"),               # history + student deletion
++    ("idx_class_subjects_subject", "class_subjects", "subject_id"),                      # classes taking a subject
++    ("idx_class_subjects_teacher", "class_subjects", "teacher_id"),                      # a teacher's assignments
++    ("idx_classes_form_teacher", "classes", "form_teacher_id"),                          # a teacher's form class
++    ("idx_result_publication_class_term", "result_publication", "class_id, term_id"),    # publication lock check
++    ("idx_students_school_active_name", "students", "school_id, is_active, last_name"),  # school-wide student lists
++    ("idx_students_lower_username", "students", "lower(username)"),                      # case-insensitive username checks
++)
++
++
++def ensure_sqlite_performance_indexes(conn):
++    """Create any missing index above.  Deliberately NOT a registered migration step: these indexes are a SQLite
++    tuning detail, so they stay out of the migration/step counts the verified PostgreSQL migration set is built from.
++    Idempotent and cheap: when every index already exists it only reads sqlite_master and takes no write lock.
++    Returns the names it created."""
++    present = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
++    created = []
++    for name, table, columns in SQLITE_PERFORMANCE_INDEXES:
++        if name not in present and table_exists(conn, table):
++            conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {table}({columns})")
++            created.append(name)
++    if created:
++        conn.execute("PRAGMA optimize")
++        conn.commit()
++    return created
++
++
+diff --git a/docs/SQLITE_HARDENING.md b/docs/SQLITE_HARDENING.md
+new file mode 100644
+index 0000000..bc2a50c
+--- /dev/null
++++ b/docs/SQLITE_HARDENING.md
+@@ -0,0 +1,117 @@
++# SQLite hardening and background PDFs
++
++Applies to SQLite mode only (no `DATABASE_URL`). PostgreSQL mode never imports `sqlite_ops.py`, and the verified
++PostgreSQL migration set (88 migrations) is unchanged by any of this.
++
++## 1. WAL mode and busy_timeout  (`sqlite_ops.configure_connection`, used by `db.get_db()`)
++
++| Setting | Value | Why |
++|---|---|---|
++| `journal_mode` | **WAL** (now the default) | readers no longer block the writer and the writer no longer blocks readers |
++| `busy_timeout` | **30 000 ms** (`SQLITE_BUSY_TIMEOUT_MS`, clamped 1-120 s) | a second writer waits instead of failing; well under Gunicorn's 120 s worker timeout |
++| `synchronous` | NORMAL (only when WAL is active) | safe in WAL, far fewer fsyncs |
++| `journal_size_limit` | 64 MiB | the `-wal` file is truncated back after a checkpoint instead of growing forever |
++| `temp_store` / `cache_size` | memory / 8 MiB per connection | cheaper sorts and repeated lookups |
++| `foreign_keys` | OFF (unchanged) | legacy rows are not FK-clean |
++
++`SQLITE_WAL=0` forces WAL off, `SQLITE_WAL=1` forces it on. With neither set, WAL is **on everywhere except PythonAnywhere**
++(detected from `PYTHONANYWHERE_DOMAIN`/`PYTHONANYWHERE_SITE`), whose network file system cannot provide WAL's shared memory.
++Previously WAL was only on when `DATA_DIR` was set. WAL is stored in the database file, so turning the variable off later does
++not convert an existing database back; use `sqlite3 school.db "PRAGMA journal_mode=DELETE"` with the app stopped if you must.
++WAL adds `school.db-wal` and `school.db-shm` beside the database: **never copy `school.db` alone while the app is running** -
++use the backup commands below.
++
++## 2. Short transactions
++
++The app opens a connection per request and commits explicitly. An audit of every function (a write followed by a slow call
++before `commit`/`close`) found two places that held a write lock across an SMTP call - the billing e-mail job and platform
++school activation - and both now commit first. Nothing else sends e-mail, renders a PDF, calls the AI provider or sleeps while
++a write transaction is open. PDF routes already closed their connection before rendering; background PDFs keep that rule.
++
++## 3. Database-lock retry  (`sqlite_ops.retry_on_lock`, `_database_busy` handler)
++
++`busy_timeout` cannot help one case: a connection that read first and then tries to write after another writer committed gets
++`SQLITE_BUSY` immediately. The write routes that are safe to repeat are therefore wrapped: they re-run on a fresh connection
++up to 4 times with jittered back-off, never beyond 60 s in total, and only for "database is locked/busy" errors (any other
++error is raised at once, untouched).
++
++Wrapped: score entry (form and per-row API), class roll call, staff attendance (admin page, check-in, check-out), sync report.
++Deliberately **not** wrapped: PDF/CSV downloads, uploads and anything that sends e-mail or touches files before writing.
++
++If a lock outlives all that, the app answers **503 + `Retry-After: 3`** (JSON `{"busy": true}` for API/JSON callers, a short
++message for browsers) instead of a 500. The offline sync client already treats 5xx as "retry later", so queued changes are kept
++and replayed.
++
++## 4. Indexes  (`db.SQLITE_PERFORMANCE_INDEXES`, `db.ensure_sqlite_performance_indexes`)
++
++Found by running `EXPLAIN QUERY PLAN` over all ~1,180 queries in the code on a fresh database. Full scans of `terms` fell
++from 12 queries to 1, `score_history` 4 to 0, `class_subjects` 2 to 0, `students` 2 to 0, `scores` 1 to 0, `classes` 1 to 0,
++and the one on-the-fly temporary index disappeared.
++
++| Index | Serves |
++|---|---|
++| `idx_terms_session_active (session_id, is_active)` | terms of a session, the active term |
++| `idx_sessions_school_active (school_id, is_active)` | the school's active session |
++| `idx_enrollments_session_class (session_id, class_id)` | class roster for a session |
++| `idx_scores_term_subject (term_id, subject_id)` | score sheet / results per term and subject |
++| `idx_score_history_student (student_id, term_id)` | score history, student deletion |
++| `idx_class_subjects_subject (subject_id)`, `idx_class_subjects_teacher (teacher_id)` | subject's classes, a teacher's assignments |
++| `idx_classes_form_teacher (form_teacher_id)` | a teacher's form class |
++| `idx_result_publication_class_term (class_id, term_id)` | publication-lock checks |
++| `idx_students_school_active_name (school_id, is_active, last_name)` | school-wide student lists |
++| `idx_students_lower_username (lower(username))` | case-insensitive username checks |
++
++Existing indexes already cover student/class lookups (`students(class_id, admission_no)`, `scores(student_id, subject_id,
++term_id)`, `enrollments(student_id, session_id)`, attendance by class/term/date). The new ones are created at start-up inside
++the existing cross-worker migration lock, with `IF NOT EXISTS`; when all exist the step only reads `sqlite_master`. They are
++**not** a registered migration step, so PostgreSQL's migration inventory and snapshot are unaffected (PostgreSQL does not get
++these indexes; add a PostgreSQL migration for them separately if you want parity there).
++
++## 5. Safe backups  (`sqlite_ops.safe_backup`; used by `backup_db.py`, `local_backup.py`, the pre-migration snapshot)
++
++```bash
++python backup_db.py                       # verified copy in <data folder>/backups, newest 14 kept
++python backup_db.py --keep 30 --dest /some/folder
++python local_backup.py backup | list | restore <file>      # restore: stop the server first
++```
++
++* SQLite's online-backup API copies 256 pages at a time with short pauses, so the site keeps writing during a backup and the copy
++  is a consistent snapshot (including data still in the `-wal` file).
++* It is written to `<name>.partial`, checked with `PRAGMA integrity_check` (plus "has a schools table" for the scripts), fsynced
++  and only then renamed into place. A crash or a failed check leaves **no file under the backup's name**; an existing backup is
++  never overwritten; a missing source database is an error (not an empty "backup").
++* Backups are single self-contained files (no `-wal` sidecar). Restore removes the live `-wal`/`-shm` before swapping the file
++  and first saves the current database as `pre-restore-<time>.db`. Stale `.partial` files are cleaned, pruning only ever
++  touches finished backups.
++* Uploaded files (`materials/`, logos...) are separate: `local_backup.py` zips them; for a server, back up the data volume
++  too. Keep copies **off** the machine (provider volume snapshots, `rclone`, etc.).
++
++## 6. Background PDF generation  (`pdf_jobs.py`, routes in `app.py`)
++
++Whole-class result PDFs and broadsheets can take a minute or more (each sheet is printed through headless Chromium). Two
++buttons - **Prepare in background** on the class results page and on the broadsheet page - (or `?background=1` on
++`/class/<id>/results_pdf` and `/broadsheet/<id>/pdf`) queue the job and open a status page that updates itself and downloads
++the PDF when it is ready. The existing **Download** buttons are unchanged and still render synchronously. Single-student
++PDFs stay synchronous (fast, and the user is waiting for exactly that file).
++
++* The request checks access exactly as before, loads the data, **closes its database connection**, then queues the render.
++  The render never holds a database transaction.
++* Job state is one small JSON file (and the finished PDF) in `<data folder>/pdf_jobs/`, written atomically, so any Gunicorn
++  worker can answer `/pdf-jobs/<id>`, `/pdf-jobs/<id>/status`, `/pdf-jobs/<id>/download`.
++* A job belongs to one school **and** one user; anyone else (another school, another user, anonymous) gets 404/login. Ids are
++  24 random characters; malformed ids never touch the file system; the status JSON never contains school/user ids or paths.
++* Limits (environment variables): `PDF_JOB_WORKERS` 1 renders at a time per process (Chromium is memory-hungry),
++  `PDF_JOB_MAX_ACTIVE_PER_SCHOOL` 3, `PDF_JOB_TTL_SECONDS` 24 h, `PDF_JOB_STALE_SECONDS` 20 min (a job whose process
++  restarted is shown as failed instead of polling forever).
++* A render error is shown to the user and does not stop the worker. If Chromium is unavailable the existing reportlab fallback
++  is used, as before.
++* Assumes the web workers share the data folder (true for one server/volume). With several separate replicas, use a shared
++  volume or keep using the synchronous download.
++
++## 7. Verify
++
++```bash
++python tests/sqlite_hardening_scenarios.py        # 66 end-to-end checks over real HTTP, fresh database
++python -m pytest tests/test_sqlite_hardening.py tests/test_sqlite_hardening_behavior.py
++sqlite3 instance/school.db "PRAGMA journal_mode; PRAGMA busy_timeout;"   # busy_timeout is per connection: shows 0 from the CLI
++```
+diff --git a/local_backup.py b/local_backup.py
+index bcf2bd3..39f171d 100644
+--- a/local_backup.py
++++ b/local_backup.py
+@@ -55,18 +55,11 @@ def make_backup(keep=14, include_files=True, prefix="school"):
+         raise RuntimeError("There is no database to back up yet.")
+     stamp = _stamp()
+     target = os.path.join(backup_dir(), f"{prefix}-{stamp}.db")
+-    src = sqlite3.connect(db.DB_PATH, timeout=60)
++    import sqlite_ops
+     try:
+-        dst = sqlite3.connect(target)
+-        try:
+-            src.backup(dst)
+-        finally:
+-            dst.close()
+-    finally:
+-        src.close()
+-    if not verify(target):
+-        os.remove(target)
+-        raise RuntimeError("The backup failed its integrity check and was discarded.")
++        sqlite_ops.safe_backup(db.DB_PATH, target, check=lambda p: None if verify(p) else "not a My School Hub database")
++    except RuntimeError as exc:
++        raise RuntimeError(f"The backup failed its integrity check and was discarded. ({exc})")
+     if include_files:
+         folders = [(n, os.path.join(db.INSTANCE_DIR, n)) for n in FILE_DIRS if os.path.isdir(os.path.join(db.INSTANCE_DIR, n))]
+         if folders:
+@@ -81,12 +74,10 @@ def make_backup(keep=14, include_files=True, prefix="school"):
+ 
+ 
+ def _prune(keep):
+-    if keep <= 0:
+-        return
++    import sqlite_ops
+     for pattern_prefix, suffix in (("school-", ".db"), ("files-", ".zip")):
+-        names = sorted(f for f in os.listdir(backup_dir()) if f.startswith(pattern_prefix) and f.endswith(suffix))
+-        for old in names[:-keep]:
+-            os.remove(os.path.join(backup_dir(), old))
++        sqlite_ops.prune_backups(backup_dir(), pattern_prefix, suffix, keep)
++    sqlite_ops.remove_stale_partials(backup_dir())
+ 
+ 
+ def list_backups():
+@@ -108,15 +99,8 @@ def restore_backup(name):
+     safety = None
+     if os.path.exists(db.DB_PATH):
+         safety = os.path.join(backup_dir(), f"pre-restore-{_stamp()}.db")
+-        src = sqlite3.connect(db.DB_PATH, timeout=60)
+-        try:
+-            dst = sqlite3.connect(safety)
+-            try:
+-                src.backup(dst)
+-            finally:
+-                dst.close()
+-        finally:
+-            src.close()
++        import sqlite_ops
++        sqlite_ops.safe_backup(db.DB_PATH, safety)
+     tmp = db.DB_PATH + ".restoring"
+     shutil.copyfile(path, tmp)
+     if not verify(tmp):
+diff --git a/offline_sync.py b/offline_sync.py
+index f03f1d4..6370a83 100644
+--- a/offline_sync.py
++++ b/offline_sync.py
+@@ -17,6 +17,7 @@ This module adds three things around that replay, without touching the routes th
+                   server-date-only attendance rule must never be bypassed silently.
+ 3. Visibility   - status / report / conflict endpoints for the Sync Center page.
+ """
++from sqlite_ops import retry_on_lock
+ import datetime
+ import hashlib
+ import json
+@@ -382,6 +383,7 @@ def _register_routes():
+ 
+     @sync_bp.route("/api/sync/report", methods=["POST"])
+     @login_required()
++    @retry_on_lock
+     def sync_report():
+         """The browser reports how a sync run went, so administrators can see device activity."""
+         b = request.get_json(silent=True) or {}
+diff --git a/pdf_jobs.py b/pdf_jobs.py
+new file mode 100644
+index 0000000..2edc7a2
+--- /dev/null
++++ b/pdf_jobs.py
+@@ -0,0 +1,186 @@
++"""Background PDF generation for the large, slow documents (whole-class result PDF, broadsheet).
++
++Why: rendering a class of result sheets prints every sheet through headless Chromium; for a big class that can take
++a minute or more.  Done inside the request it ties up a web worker thread, can hit the browser/proxy timeout and
++makes the download look hung.  Here the request only validates access, snapshots the data and enqueues; a small
++worker pool renders it; the browser polls a status page and downloads when it is ready.
++
++Design
++* The synchronous download routes are unchanged.  Background mode is opt-in per request (``?background=1``).
++* Job state lives in small JSON files (and the finished PDF) under ``<data folder>/pdf_jobs/``, written atomically.
++  Any Gunicorn worker can therefore answer status/download requests, whichever worker is rendering.
++* The render function receives NO database connection: the request loads everything first and closes its connection,
++  so a long render never holds a database transaction (short-transactions rule).
++* A job belongs to one school and one user; status/download are refused to anyone else.  Job ids are unguessable.
++* Bounded: at most ``PDF_JOB_WORKERS`` (default 1) renders at once, at most ``PDF_JOB_MAX_ACTIVE_PER_SCHOOL`` (default 3)
++  queued/running jobs per school; finished files expire after ``PDF_JOB_TTL_SECONDS`` (default 24 h).
++* A queued/running job nobody has touched for ``PDF_JOB_STALE_SECONDS`` (default 20 min, e.g. the process was
++  restarted mid-render) is reported as failed so the user is never left polling forever.
++* Single-host design: it assumes the web workers share the data folder, as the SQLite deployment already does.
++"""
++from __future__ import annotations
++
++import io
++import json
++import logging
++import os
++import re
++import secrets
++import threading
++import time
++from concurrent.futures import ThreadPoolExecutor
++from typing import Any, Callable, Mapping
++
++log = logging.getLogger("pdf_jobs")
++
++QUEUED, RUNNING, DONE, FAILED = "queued", "running", "done", "failed"
++ACTIVE = (QUEUED, RUNNING)
++_ID = re.compile(r"[A-Za-z0-9_-]{20,40}")
++
++
++def _int_env(env: Mapping[str, str], name: str, default: int, lo: int, hi: int) -> int:
++    try:
++        return max(lo, min(hi, int((env.get(name) or "").strip())))
++    except ValueError:
++        return default
++
++
++class PdfJobStore:
++    def __init__(self, directory: str, *, ttl_s: int = 24 * 3600, stale_s: int = 20 * 60, max_active_per_school: int = 3,
++                 clock: Callable[[], float] = time.time):
++        self.dir, self.ttl_s, self.stale_s, self.max_active, self.clock = directory, ttl_s, stale_s, max_active_per_school, clock
++        self._lock = threading.Lock()
++
++    # ---- paths -------------------------------------------------------------------------------------------------
++    def _json(self, job_id: str) -> str:
++        return os.path.join(self.dir, f"{job_id}.json")
++
++    def pdf_path(self, job_id: str) -> str:
++        return os.path.join(self.dir, f"{job_id}.pdf")
++
++    @staticmethod
++    def valid_id(job_id: Any) -> bool:
++        return isinstance(job_id, str) and bool(_ID.fullmatch(job_id))
++
++    # ---- state -------------------------------------------------------------------------------------------------
++    def _write(self, job: dict) -> None:
++        os.makedirs(self.dir, exist_ok=True)
++        tmp = self._json(job["id"]) + f".{os.getpid()}.{threading.get_ident()}.tmp"
++        with open(tmp, "w", encoding="utf-8") as fh:
++            json.dump(job, fh)
++            fh.flush()
++            os.fsync(fh.fileno())
++        os.replace(tmp, self._json(job["id"]))
++
++    def read(self, job_id: str) -> dict | None:
++        if not self.valid_id(job_id):
++            return None
++        try:
++            with open(self._json(job_id), encoding="utf-8") as fh:
++                job = json.load(fh)
++        except (OSError, ValueError):
++            return None
++        if job.get("status") in ACTIVE and self.clock() - float(job.get("updated_at", 0)) > self.stale_s:
++            job.update(status=FAILED, error="The PDF job was interrupted (the server restarted). Please start it again.")
++        return job
++
++    def active_count(self, school_id: int) -> int:
++        n = 0
++        try:
++            names = os.listdir(self.dir)
++        except OSError:
++            return 0
++        for name in names:
++            if name.endswith(".json"):
++                job = self.read(name[:-5])
++                if job and job.get("school_id") == school_id and job.get("status") in ACTIVE:
++                    n += 1
++        return n
++
++    def create(self, *, kind: str, school_id: int, user_id: int, filename: str) -> dict:
++        with self._lock:
++            self.cleanup()
++            if self.active_count(school_id) >= self.max_active:
++                raise TooManyJobs(f"{self.max_active} PDF jobs are already in progress for this school.")
++            now = self.clock()
++            job = {"id": secrets.token_urlsafe(18), "kind": kind, "school_id": school_id, "user_id": user_id,
++                   "filename": filename, "status": QUEUED, "created_at": now, "updated_at": now, "error": None, "bytes": None}
++            self._write(job)
++            return job
++
++    def update(self, job_id: str, **fields) -> dict:
++        job = self.read(job_id) or {}
++        job.update(fields, updated_at=self.clock())
++        self._write(job)
++        return job
++
++    def owned_by(self, job_id: str, school_id: Any, user_id: Any) -> dict | None:
++        job = self.read(job_id)
++        if job and job.get("school_id") == school_id and job.get("user_id") == user_id:
++            return job
++        return None
++
++    def cleanup(self) -> list[str]:
++        removed, now = [], self.clock()
++        try:
++            names = os.listdir(self.dir)
++        except OSError:
++            return removed
++        for name in names:
++            path = os.path.join(self.dir, name)
++            try:
++                if name.endswith((".json", ".pdf", ".tmp")) and now - os.path.getmtime(path) > self.ttl_s:
++                    os.remove(path)
++                    removed.append(name)
++            except OSError:
++                pass
++        return removed
++
++
++class TooManyJobs(RuntimeError):
++    pass
++
++
++class PdfJobRunner:
++    """Runs ``render`` for a job on a small thread pool and records the outcome in the store."""
++
++    def __init__(self, store: PdfJobStore, *, workers: int = 1, inline: bool = False):
++        self.store, self.inline = store, inline
++        self._pool = None if inline else ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="pdf-job")
++
++    def submit(self, job: dict, render: Callable[[], Any], *, context: Callable[[Callable[[], Any]], Any] | None = None) -> None:
++        """``render()`` returns bytes or a BytesIO.  ``context`` wraps it (the app uses it to push a Flask context)."""
++        task = lambda: self._run(job["id"], render, context)           # noqa: E731
++        if self.inline:
++            task()
++        else:
++            self._pool.submit(task)
++
++    def _run(self, job_id: str, render: Callable[[], Any], context) -> None:
++        try:
++            self.store.update(job_id, status=RUNNING)
++            data = context(render) if context else render()
++            data = data.getvalue() if isinstance(data, io.BytesIO) else bytes(data)
++            if not data.startswith(b"%PDF"):
++                raise RuntimeError("the renderer did not produce a PDF")
++            os.makedirs(self.store.dir, exist_ok=True)
++            final = self.store.pdf_path(job_id)
++            tmp = final + ".tmp"
++            with open(tmp, "wb") as fh:
++                fh.write(data)
++                fh.flush()
++                os.fsync(fh.fileno())
++            os.replace(tmp, final)                                     # the file appears only when complete
++            self.store.update(job_id, status=DONE, bytes=len(data), error=None)
++        except Exception as exc:                                       # never let a render error kill the worker thread
++            log.exception("PDF job %s failed", job_id)
++            try:
++                self.store.update(job_id, status=FAILED, error=f"{type(exc).__name__}: {str(exc)[:300]}")
++            except Exception:
++                log.exception("could not record failure of PDF job %s", job_id)
++
++
++def public_view(job: dict) -> dict:
++    """What the browser may see (no school/user ids, no server paths)."""
++    return {"id": job["id"], "status": job["status"], "filename": job["filename"], "kind": job["kind"],
++            "bytes": job.get("bytes"), "error": job.get("error") if job["status"] == FAILED else None}
+diff --git a/sqlite_ops.py b/sqlite_ops.py
+new file mode 100644
+index 0000000..331a75e
+--- /dev/null
++++ b/sqlite_ops.py
+@@ -0,0 +1,233 @@
++"""SQLite operational hardening for My School Hub (SQLite mode only; PostgreSQL never imports this).
++
++Three small, independent pieces:
++
++* ``configure_connection`` - WAL journal mode, a bounded busy_timeout and a few safe per-connection settings.
++* ``retry_on_lock`` / ``run_with_retry`` - bounded, jittered retry for "database is locked" / "database is busy".
++* ``safe_backup`` - SQLite online-backup into a ``.partial`` file, integrity-checked, fsynced, then atomically renamed,
++  so a crash can never leave a half-written file under a backup's real name.
++
++Why each exists
++---------------
++Many devices sync at once and SQLite allows ONE writer.  WAL lets readers and the writer run side by side; busy_timeout
++makes a second writer wait instead of failing at once.  A wait does not help in one case: a connection that read
++first and then tries to write while another writer has committed in between gets SQLITE_BUSY_SNAPSHOT immediately
++(no waiting).  Re-running the whole request on a fresh connection fixes that, which is what ``retry_on_lock`` does for
++the write routes that are safe to repeat.
++"""
++from __future__ import annotations
++
++import functools
++import logging
++import os
++import random
++import sqlite3
++import time
++from typing import Any, Callable, Mapping
++
++log = logging.getLogger("sqlite_ops")
++
++BUSY_TIMEOUT_DEFAULT_MS = 30_000          # a writer waits up to 30 s (Gunicorn's worker timeout is 120 s)
++BUSY_TIMEOUT_MIN_MS, BUSY_TIMEOUT_MAX_MS = 1_000, 120_000
++JOURNAL_SIZE_LIMIT = 64 * 1024 * 1024     # truncate the -wal file back to 64 MiB after a checkpoint
++CACHE_KIB = 8 * 1024                      # 8 MiB page cache per connection (negative cache_size = KiB)
++
++
++# ---------------------------------------------------------------------------------------------- settings
++def busy_timeout_ms(env: Mapping[str, str] | None = None) -> int:
++    """SQLITE_BUSY_TIMEOUT_MS, clamped to 1-120 s; invalid values fall back to the default."""
++    env = os.environ if env is None else env
++    raw = (env.get("SQLITE_BUSY_TIMEOUT_MS") or "").strip()
++    try:
++        value = int(raw)
++    except ValueError:
++        return BUSY_TIMEOUT_DEFAULT_MS
++    return max(BUSY_TIMEOUT_MIN_MS, min(BUSY_TIMEOUT_MAX_MS, value))
++
++
++def wal_wanted(env: Mapping[str, str] | None = None) -> bool:
++    """WAL is on by default.  SQLITE_WAL=0/1 forces it.  It is left off on PythonAnywhere, whose network file system
++    does not provide the shared memory WAL needs."""
++    env = os.environ if env is None else env
++    forced = (env.get("SQLITE_WAL") or "").strip()
++    if forced == "1":
++        return True
++    if forced == "0":
++        return False
++    return not (env.get("PYTHONANYWHERE_DOMAIN") or env.get("PYTHONANYWHERE_SITE"))
++
++
++def configure_connection(conn: sqlite3.Connection, *, wal: bool | None = None, busy_ms: int | None = None) -> str:
++    """Apply the standard settings to a new connection and return the journal mode in effect."""
++    busy_ms = busy_timeout_ms() if busy_ms is None else busy_ms
++    wal = wal_wanted() if wal is None else wal
++    conn.execute(f"PRAGMA busy_timeout = {int(busy_ms)}")       # first, so every later pragma can wait for a lock
++    conn.execute("PRAGMA foreign_keys = OFF")                   # unchanged: the schema's legacy rows are not FK-clean
++    conn.execute("PRAGMA temp_store = MEMORY")
++    conn.execute(f"PRAGMA cache_size = -{CACHE_KIB}")
++    mode = "delete"
++    try:
++        mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
++        if wal and mode != "wal":
++            mode = str(conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]).lower()
++        if mode == "wal":                                       # synchronous=NORMAL is only safe in WAL mode
++            conn.execute("PRAGMA synchronous = NORMAL")
++            conn.execute(f"PRAGMA journal_size_limit = {JOURNAL_SIZE_LIMIT}")
++    except sqlite3.Error:
++        pass                                                    # a file system that cannot do WAL: carry on as-is
++    return mode
++
++
++# ---------------------------------------------------------------------------------------------- lock retry
++_LOCK_MARKERS = ("database is locked", "database table is locked", "database schema is locked", "database is busy")
++
++
++def is_lock_error(exc: BaseException) -> bool:
++    return isinstance(exc, sqlite3.OperationalError) and any(m in str(exc).lower() for m in _LOCK_MARKERS)
++
++
++def run_with_retry(fn: Callable[..., Any], *args, attempts: int = 4, base_delay: float = 0.15, max_delay: float = 2.0,
++                   deadline_s: float = 60.0, sleep: Callable[[float], None] = time.sleep,
++                   clock: Callable[[], float] = time.monotonic, **kwargs):
++    """Call ``fn`` and retry only when SQLite reports a lock/busy error.
++
++    Retries stop after ``attempts`` calls or once ``deadline_s`` seconds have passed (so the request still finishes
++    inside the web server's timeout).  Any other exception is raised immediately and untouched.  The last lock error
++    is re-raised if every attempt failed.  Only wrap work that is safe to repeat: it must open its own connection and
++    must not have non-database side effects before the write.
++    """
++    start, delay = clock(), base_delay
++    for attempt in range(1, attempts + 1):
++        try:
++            return fn(*args, **kwargs)
++        except sqlite3.OperationalError as exc:
++            if not is_lock_error(exc) or attempt == attempts:
++                raise
++            pause = min(max_delay, delay) * (0.5 + random.random())
++            if clock() - start + pause > deadline_s:
++                raise
++            log.warning("database locked (attempt %d/%d); retrying in %.2fs", attempt, attempts, pause)
++            sleep(pause)
++            delay *= 2
++
++
++def retry_on_lock(_fn: Callable | None = None, **options):
++    """Decorator form of ``run_with_retry``; usable bare (``@retry_on_lock``) or with options."""
++    def decorator(fn):
++        @functools.wraps(fn)
++        def wrapper(*args, **kwargs):
++            return run_with_retry(fn, *args, **options, **kwargs)
++        wrapper.retries_on_lock = True            # introspectable (functools.wraps in outer decorators copies it)
++        return wrapper
++    return decorator(_fn) if callable(_fn) else decorator
++
++
++# ---------------------------------------------------------------------------------------------- backups
++def _fsync_path(path: str, directory: bool = False) -> None:
++    try:
++        fd = os.open(path, os.O_RDONLY | (getattr(os, "O_DIRECTORY", 0) if directory else 0))
++    except OSError:
++        return                                                  # e.g. Windows cannot open a directory: best effort only
++    try:
++        os.fsync(fd)
++    except OSError:
++        pass
++    finally:
++        os.close(fd)
++
++
++def integrity_verdict(path: str) -> str:
++    """'ok' or the first problem SQLite reports, opening the file read-only."""
++    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
++    try:
++        return str(conn.execute("PRAGMA integrity_check").fetchone()[0])
++    finally:
++        conn.close()
++
++
++def safe_backup(src_path: str, target: str, *, pages: int = 256, pause_s: float = 0.02, busy_ms: int = 60_000,
++                check: Callable[[str], str | None] | None = None) -> dict[str, Any]:
++    """Copy the live database to ``target`` safely and atomically.
++
++    1. the online-backup API copies ``pages`` pages at a time, pausing between steps, so a busy site keeps serving
++       writes while the copy runs and the copy is a consistent snapshot (a plain file copy of a busy database can be
++       corrupt, especially in WAL mode where recent data lives in the -wal file);
++    2. the copy is written to ``<target>.partial``, checked with PRAGMA integrity_check (and ``check``, which may
++       return a problem string), and fsynced;
++    3. only then is it renamed to ``target`` (atomic on one volume).  On any failure the partial file is deleted and
++       nothing exists under ``target``; an existing ``target`` is never overwritten.
++
++    Returns ``{"path", "bytes", "integrity", "seconds"}``.  Raises RuntimeError on a failed check, FileNotFoundError if the source
++    database does not exist, FileExistsError if ``target`` already exists, and lets sqlite3/OS errors through after cleaning up.
++    """
++    if not os.path.isfile(src_path):
++        raise FileNotFoundError(f"there is no database to back up at {src_path}")   # sqlite3.connect would create an empty one
++    if os.path.exists(target):
++        raise FileExistsError(f"backup target already exists: {target}")
++    partial = target + ".partial"
++    started = time.monotonic()
++    os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
++    for stale in (partial, partial + "-wal", partial + "-shm", partial + "-journal"):
++        try:
++            os.remove(stale)
++        except FileNotFoundError:
++            pass
++    try:
++        src = sqlite3.connect(src_path, timeout=busy_ms / 1000)
++        try:
++            dst = sqlite3.connect(partial)
++            try:
++                src.backup(dst, pages=pages, sleep=pause_s)
++                dst.execute("PRAGMA journal_mode = DELETE")     # a single self-contained file, no -wal sidecar
++            finally:
++                dst.close()
++        finally:
++            src.close()
++        verdict = integrity_verdict(partial)
++        if verdict != "ok":
++            raise RuntimeError(f"The backup failed its integrity check ({verdict}) and was discarded.")
++        problem = check(partial) if check else None
++        if problem:
++            raise RuntimeError(f"The backup failed its content check ({problem}) and was discarded.")
++        _fsync_path(partial)
++        os.replace(partial, target)
++        _fsync_path(os.path.dirname(os.path.abspath(target)), directory=True)
++    except BaseException:
++        for leftover in (partial, partial + "-wal", partial + "-shm", partial + "-journal"):
++            try:
++                os.remove(leftover)
++            except FileNotFoundError:
++                pass
++        raise
++    return {"path": target, "bytes": os.path.getsize(target), "integrity": "ok",
++            "seconds": round(time.monotonic() - started, 3)}
++
++
++def prune_backups(directory: str, prefix: str, suffix: str, keep: int) -> list[str]:
++    """Delete all but the newest ``keep`` finished backups named ``<prefix>*<suffix>``.  ``.partial`` files never match."""
++    if keep <= 0:
++        return []
++    names = sorted(f for f in os.listdir(directory) if f.startswith(prefix) and f.endswith(suffix))
++    removed = []
++    for old in names[:-keep]:
++        try:
++            os.remove(os.path.join(directory, old))
++            removed.append(old)
++        except OSError:
++            pass
++    return removed
++
++
++def remove_stale_partials(directory: str, max_age_s: float = 3600.0) -> list[str]:
++    """Clean up ``*.partial`` files left by a crashed backup (older than ``max_age_s``)."""
++    removed, now = [], time.time()
++    for f in os.listdir(directory):
++        if f.endswith(".partial"):
++            p = os.path.join(directory, f)
++            try:
++                if now - os.path.getmtime(p) > max_age_s:
++                    os.remove(p)
++                    removed.append(f)
++            except OSError:
++                pass
++    return removed
+diff --git a/templates/broadsheet.html b/templates/broadsheet.html
+index c26b3e5..4fbdc0b 100644
+--- a/templates/broadsheet.html
++++ b/templates/broadsheet.html
+@@ -17,7 +17,7 @@
+             {% endfor %}
+         </select>
+     </form>
+-    {% if not pub_state or pub_state.published %}<a class="btn btn-primary" href="{{ url_for('broadsheet_pdf', class_id=class_row.id, term_id=term.id) }}">⬇ Download PDF</a>
++    {% if not pub_state or pub_state.published %}<a class="btn btn-primary" href="{{ url_for('broadsheet_pdf', class_id=class_row.id, term_id=term.id) }}">⬇ Download PDF</a> <a class="btn" href="{{ url_for('broadsheet_pdf', class_id=class_row.id, term_id=term.id, background=1) }}" title="Prepare the PDF in the background and download it when ready">Prepare in background</a>
+     <a class="btn btn-gold" href="{{ url_for('broadsheet_print', class_id=class_row.id, term_id=term.id, auto=1) }}" target="_blank" rel="noopener">🖨 Print Broadsheet</a>{% else %}<span class="badge">{{ pub_state.label }} — preview only</span>{% endif %}
+     {% if cumulative_enabled %}
+     <a class="btn btn-primary" href="{{ url_for('cumulative_broadsheet', class_id=class_row.id, session_id=term.session_id, term_id=term.id) }}">📊 Annual / Cumulative Broadsheet</a>
+diff --git a/templates/class_results_list.html b/templates/class_results_list.html
+index 3c23d6f..413d566 100644
+--- a/templates/class_results_list.html
++++ b/templates/class_results_list.html
+@@ -17,7 +17,7 @@
+         {% endfor %}
+     </select>
+ </form>
+-{% if not pub_state or pub_state.published %}<a class="btn btn-primary" href="{{ url_for('class_results_pdf', class_id=class_row.id, term_id=term.id) }}">⬇ Download All Results as One PDF</a>{% else %}<span class="badge">{{ pub_state.label }} — preview only; PDF unlocks after publication</span>{% endif %}
++{% if not pub_state or pub_state.published %}<a class="btn btn-primary" href="{{ url_for('class_results_pdf', class_id=class_row.id, term_id=term.id) }}">⬇ Download All Results as One PDF</a> <a class="btn" href="{{ url_for('class_results_pdf', class_id=class_row.id, term_id=term.id, background=1) }}" title="For big classes: prepare the PDF in the background and download it when ready">Prepare in background</a>{% else %}<span class="badge">{{ pub_state.label }} — preview only; PDF unlocks after publication</span>{% endif %}
+ 
+ <div class="card">
+     <div class="table-responsive"><table class="table table-hover align-middle">
+diff --git a/templates/pdf_job.html b/templates/pdf_job.html
+new file mode 100644
+index 0000000..39f8d3b
+--- /dev/null
++++ b/templates/pdf_job.html
+@@ -0,0 +1,34 @@
++{% extends "base.html" %}
++{% block title %}Preparing PDF{% endblock %}
++{% block content %}
++<h1>Preparing your PDF</h1>
++<div class="card" style="max-width:640px;padding:1.2rem 1.4rem" id="pdf-job" data-status-url="{{ url_for('pdf_job_status', job_id=job.id) }}" data-download-url="{{ url_for('pdf_job_download', job_id=job.id) }}">
++  <p style="margin:0 0 .4rem"><strong>{{ job.filename }}</strong></p>
++  <p id="pdf-job-message" style="margin:0 0 .8rem">Your document is being prepared in the background. You can keep this page open or come back to it later &mdash; nothing is lost if you leave.</p>
++  <p id="pdf-job-actions" style="margin:0">
++    <a class="btn btn-primary" id="pdf-job-download" href="{{ url_for('pdf_job_download', job_id=job.id) }}" style="display:none">&#11015; Download PDF</a>
++    <a class="btn" id="pdf-job-back" href="{{ back_url or url_for('dashboard') }}">Back</a>
++  </p>
++</div>
++<script>
++(function(){
++  var box=document.getElementById('pdf-job'); if(!box) return;
++  var msg=document.getElementById('pdf-job-message'), dl=document.getElementById('pdf-job-download');
++  var delay=1500, tries=0;
++  function show(text){ msg.textContent=text; }
++  function poll(){
++    tries++;
++    fetch(box.dataset.statusUrl,{credentials:'same-origin',headers:{'Accept':'application/json'},cache:'no-store'})
++      .then(function(r){ if(!r.ok) throw new Error(r.status); return r.json(); })
++      .then(function(j){
++        if(j.status==='done'){ show('Your PDF is ready.'); dl.style.display='inline-block'; window.location.href=box.dataset.downloadUrl; return; }
++        if(j.status==='failed'){ show(j.error||'The PDF could not be prepared. Please go back and try again.'); return; }
++        show(j.status==='running' ? 'Rendering the pages\u2026' : 'Waiting for its turn\u2026');
++        delay=Math.min(5000, delay+500); setTimeout(poll, delay);
++      })
++      .catch(function(){ if(tries<60){ show('Checking again\u2026'); setTimeout(poll, 4000);} else { show('Lost contact with the server. Reload this page to check again.'); } });
++  }
++  setTimeout(poll, delay);
++})();
++</script>
++{% endblock %}
+diff --git a/tests/sqlite_hardening_scenarios.py b/tests/sqlite_hardening_scenarios.py
+new file mode 100644
+index 0000000..46dd73b
+--- /dev/null
++++ b/tests/sqlite_hardening_scenarios.py
+@@ -0,0 +1,260 @@
++"""End-to-end scenarios for SQLite hardening + background PDFs (own process, fresh DB, real HTTP requests).
++Run: python tests/sqlite_hardening_scenarios.py   (exit 0 = all passed)"""
++import logging
++import os
++import re
++import sqlite3
++import sys
++import tempfile
++import threading
++import time
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="hardening_app_")
++for k in ("SQLITE_WAL", "PYTHONANYWHERE_DOMAIN", "PYTHONANYWHERE_SITE", "DATABASE_URL"):
++    os.environ.pop(k, None)
++sys.path.insert(0, ROOT)
++sys.path.insert(0, os.path.join(ROOT, "tests"))
++os.chdir(ROOT)
++
++import app as A
++import db as D
++import pdf_jobs
++import sqlite_ops
++import wf_helper as W
++from db import get_db
++from werkzeug.security import generate_password_hash
++
++A.app.config["TESTING"] = False
++A.app.config["PROPAGATE_EXCEPTIONS"] = False
++logging.disable(logging.CRITICAL)
++
++PASS, FAIL = 0, []
++
++
++def check(name, cond, detail=""):
++    global PASS
++    if cond:
++        PASS += 1
++    else:
++        FAIL.append(name)
++        print("FAIL:", name, str(detail)[:300])
++
++
++def html(r):
++    return r.get_data(as_text=True)
++
++
++def tok(c, page):
++    m = re.search(r'name="csrf_token" value="([^"]+)"', html(c.get(page)))
++    if m:
++        return m.group(1)
++    with c.session_transaction() as s:
++        return s.get("_csrf_token")
++
++
++def post(c, path, data=None, page=None):
++    d = dict(data or {})
++    d["csrf_token"] = tok(c, page or path)
++    return c.post(path, data=d)
++
++
++def staff(u, pw="Pass1234"):
++    A._rate_limit_store.clear()
++    c = A.app.test_client()
++    post(c, "/login", {"username": u, "password": pw}, "/login")
++    return c
++
++
++def run(sql, args=()):
++    c = get_db()
++    try:
++        c.execute(sql, args)
++        c.commit()
++    finally:
++        c.close()
++
++
++def wait_for(cond, seconds=60):
++    end = time.time() + seconds
++    while time.time() < end:
++        if cond():
++            return True
++        time.sleep(0.1)
++    return False
++
++
++# ------------------------------------------------------------------ fixtures
++pw = generate_password_hash("Pass1234")
++c0 = get_db()
++c0.execute("UPDATE users SET password_hash=?", (pw,))
++c0.execute("UPDATE terms SET is_active=1 WHERE id=1")
++c0.execute("INSERT INTO schools(name,activation_status,tenant_id,school_code) VALUES('Other College','active','2','SCH-OTHER-0001')")
++sid2 = c0.execute("SELECT id FROM schools WHERE name='Other College'").fetchone()[0]
++c0.execute("INSERT INTO users(school_id,tenant_id,name,username,password_hash,role) VALUES(?,?,?,?,?,'admin')", (sid2, "2", "Other Admin", "otheradmin", pw))
++c0.commit()
++c0.close()
++W.publish(A, 1)
++admin, other = staff("admin"), staff("otheradmin")
++
++# ------------------------------------------------------------------ 1. connection settings + indexes on the real app DB
++conn = get_db()
++check("new connections use WAL", conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal")
++check("busy_timeout is 30 s", conn.execute("PRAGMA busy_timeout").fetchone()[0] == 30000)
++check("synchronous is NORMAL", conn.execute("PRAGMA synchronous").fetchone()[0] == 1)
++have = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
++missing = [n for n, _t, _c in D.SQLITE_PERFORMANCE_INDEXES if n not in have]
++check("all performance indexes exist on a fresh database", not missing, missing)
++check("the indexes are not part of the migration registry (PostgreSQL migration counts are untouched)", conn.execute("SELECT COUNT(*) FROM schema_steps WHERE name LIKE '%performance_index%'").fetchone()[0] == 0)
++check("ensure step is a no-op when everything exists", D.ensure_sqlite_performance_indexes(conn) == [])
++conn.execute("DROP INDEX idx_scores_term_subject"); conn.commit()
++check("ensure step recreates only what is missing", D.ensure_sqlite_performance_indexes(conn) == ["idx_scores_term_subject"])
++
++
++def plan(sql, args=()):
++    return " | ".join(r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + sql, args).fetchall())
++
++
++for label, sql, idx in (
++    ("terms of a session", "SELECT * FROM terms WHERE session_id=?", "idx_terms_session_active"),
++    ("scores by term + subject", "SELECT * FROM scores WHERE subject_id=? AND term_id=?", "idx_scores_term_subject"),
++    ("class roster for a session", "SELECT * FROM enrollments WHERE session_id=? AND class_id=?", "idx_enrollments_session_class"),
++    ("score history of a student", "SELECT * FROM score_history WHERE student_id=?", "idx_score_history_student"),
++    ("publication lock by class + term", "SELECT status FROM result_publication WHERE class_id=? AND term_id=?", "idx_result_publication_class_term"),
++    ("a teacher's assignments", "SELECT 1 FROM class_subjects WHERE teacher_id=? LIMIT 1", "idx_class_subjects_teacher"),
++    ("the school's active session", "SELECT id FROM sessions WHERE school_id=? AND is_active=1", "idx_sessions_school_active"),
++):
++    p = plan(sql, (1,) * sql.count("?"))
++    check(f"query plan uses an index: {label}", idx in p and "SCAN" not in p.replace("SCAN CONSTANT", ""), p)
++conn.close()
++before = sqlite3.connect(D.DB_PATH).execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]
++D.init_db()                                                   # re-running start-up is a no-op, never an error
++after = sqlite3.connect(D.DB_PATH).execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]
++check("re-running start-up changes nothing", before == after, (before, after))
++
++# ------------------------------------------------------------------ 2. database-lock handling at the HTTP layer
++def lock_view(*a, **k):
++    raise sqlite3.OperationalError("database is locked")
++
++
++def other_view(*a, **k):
++    raise sqlite3.OperationalError("no such table: nope")
++
++
++orig = A.app.view_functions["pdf_job_status"]
++A.app.view_functions["pdf_job_status"] = lock_view
++r = admin.get("/pdf-jobs/abcdefghijklmnopqrstu/status", headers={"Accept": "application/json"})
++check("a surviving lock error answers 503 (not 500)", r.status_code == 503, r.status_code)
++check("503 carries Retry-After", r.headers.get("Retry-After") == "3")
++check("503 for an API caller is JSON the sync client understands", (r.get_json() or {}).get("busy") is True)
++r = admin.get("/pdf-jobs/abcdefghijklmnopqrstu/status")
++check("503 for a browser is a short plain message", r.status_code == 503 and "busy" in html(r).lower(), html(r)[:100])
++A.app.view_functions["pdf_job_status"] = other_view
++r = admin.get("/pdf-jobs/abcdefghijklmnopqrstu/status")
++check("any other database error is still the generic 500 with no SQL details", r.status_code == 500 and "nope" not in html(r) and "internal server error" in html(r).lower(), html(r)[:100])
++A.app.view_functions["pdf_job_status"] = orig
++
++# write routes that are safe to repeat are wrapped; others are not
++for fn in ("score_entry", "api_score_row", "roll_call", "staff_attendance", "staff_attendance_check_in", "staff_attendance_check_out"):
++    check(f"{fn} retries on a transient lock",
++          getattr(A.app.view_functions[fn], "retries_on_lock", False))
++check("sync report retries on a transient lock", getattr(A.app.view_functions["sync.sync_report"], "retries_on_lock", False))
++for fn in ("class_results_pdf", "broadsheet_pdf", "student_result_pdf"):
++    check(f"{fn} is NOT wrapped (renders PDFs / has side effects; never repeated)",
++          not getattr(A.app.view_functions[fn], "retries_on_lock", False))
++
++# ------------------------------------------------------------------ 3. the synchronous PDF routes are unchanged
++r = admin.get("/class/1/results_pdf?term_id=1")
++check("synchronous class PDF still downloads", r.status_code == 200 and r.mimetype == "application/pdf" and r.data[:4] == b"%PDF", (r.status_code, r.mimetype))
++r = admin.get("/broadsheet/1/pdf?term_id=1")
++check("synchronous broadsheet PDF still downloads", r.status_code == 200 and r.data[:4] == b"%PDF", r.status_code)
++
++# ------------------------------------------------------------------ 4. background PDF over HTTP
++def start(url, client=admin):
++    r = client.get(url)
++    m = re.search(r"/pdf-jobs/([A-Za-z0-9_-]+)", r.headers.get("Location", ""))
++    return r, (m.group(1) if m else None)
++
++
++r, job = start("/class/1/results_pdf?term_id=1&background=1")
++check("background mode redirects to a status page", r.status_code == 302 and job, r.headers.get("Location"))
++page = admin.get(f"/pdf-jobs/{job}")
++check("status page renders for the owner", page.status_code == 200 and "Preparing your PDF" in html(page))
++check("job finishes", wait_for(lambda: admin.get(f"/pdf-jobs/{job}/status").get_json()["status"] in ("done", "failed")))
++st = admin.get(f"/pdf-jobs/{job}/status").get_json()
++check("job completed successfully", st["status"] == "done" and st["bytes"] > 1000, st)
++check("status JSON exposes no school/user ids or paths", not ({"school_id", "user_id", "path"} & set(st)))
++dl = admin.get(f"/pdf-jobs/{job}/download")
++check("download returns the PDF as an attachment", dl.status_code == 200 and dl.data[:4] == b"%PDF" and "attachment" in dl.headers.get("Content-Disposition", ""), dl.status_code)
++check("the background PDF is the same kind of document as the synchronous one", abs(len(dl.data) - len(admin.get("/class/1/results_pdf?term_id=1").data)) < max(len(dl.data) * 0.5, 5000))
++
++# tenant isolation and access control on jobs
++check("another school's admin cannot see the status", other.get(f"/pdf-jobs/{job}/status").status_code == 404)
++check("another school's admin cannot download", other.get(f"/pdf-jobs/{job}/download").status_code == 404)
++check("another school's admin cannot open the page", other.get(f"/pdf-jobs/{job}").status_code == 404)
++check("anonymous users are sent to log in", A.app.test_client().get(f"/pdf-jobs/{job}/download").status_code in (302, 401, 403))
++for bad in ("../../etc/passwd", "short", "x" * 60, "a%2Fb"):
++    check(f"malformed job id {bad!r} is a 404", admin.get(f"/pdf-jobs/{bad}/download").status_code == 404)
++check("an unknown (well-formed) id is a 404", admin.get("/pdf-jobs/AAAAAAAAAAAAAAAAAAAAAAAA/status").status_code == 404)
++check("a background request for another school's class is refused like the normal one", other.get("/class/1/results_pdf?term_id=1&background=1").status_code in (302, 403, 404) and not os.path.exists(os.path.join(D.INSTANCE_DIR, "pdf_jobs", "x")))
++store, runner = A._pdf_job_runtime()
++check("no job was created for the refused request", all(store.read(n[:-5])["school_id"] == 1 for n in os.listdir(store.dir) if n.endswith(".json")))
++
++# broadsheet in the background
++r, bjob = start("/broadsheet/1/pdf?term_id=1&background=1")
++check("broadsheet background redirects to a status page", r.status_code == 302 and bjob)
++check("broadsheet job finishes", wait_for(lambda: admin.get(f"/pdf-jobs/{bjob}/status").get_json()["status"] == "done"))
++check("broadsheet download is a PDF", admin.get(f"/pdf-jobs/{bjob}/download").data[:4] == b"%PDF")
++
++# a failing render is reported, and the worker keeps working
++real_builder = A.build_class_results_pdf
++A.build_class_results_pdf = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("renderer exploded"))
++r, fjob = start("/class/1/results_pdf?term_id=1&background=1")
++check("failing job ends as failed with a reason", wait_for(lambda: admin.get(f"/pdf-jobs/{fjob}/status").get_json()["status"] == "failed"))
++check("the failure message reaches the user", "renderer exploded" in (admin.get(f"/pdf-jobs/{fjob}/status").get_json().get("error") or ""))
++check("a failed job has nothing to download", admin.get(f"/pdf-jobs/{fjob}/download").status_code == 404)
++A.build_class_results_pdf = real_builder
++r, again = start("/class/1/results_pdf?term_id=1&background=1")
++check("the worker survived the failure", wait_for(lambda: admin.get(f"/pdf-jobs/{again}/status").get_json()["status"] == "done"))
++
++# ------------------------------------------------------------------ 5. a long render never holds a database transaction
++gate, started = threading.Event(), threading.Event()
++
++
++def slow_builder(*a, **k):
++    started.set()
++    gate.wait(20)
++    return real_builder(*a, **k)
++
++
++A.build_class_results_pdf = slow_builder
++r, sjob = start("/class/1/results_pdf?term_id=1&background=1")
++check("slow job starts", started.wait(20))
++t0 = time.time()
++w = sqlite3.connect(D.DB_PATH, timeout=1)                       # 1 s busy timeout: fails if a long transaction holds the write lock
++w.execute("UPDATE schools SET name=name WHERE id=1")
++w.commit()
++w.close()
++check("a database write succeeds immediately while a PDF is rendering", time.time() - t0 < 1.0, time.time() - t0)
++check("the page that serves status is responsive meanwhile", admin.get(f"/pdf-jobs/{sjob}/status").get_json()["status"] == "running")
++
++# per-school queue limit
++store.max_active = 2
++r2, j2 = start("/class/1/results_pdf?term_id=1&background=1")          # second active job (queued behind the slow one)
++r3 = admin.get("/class/1/results_pdf?term_id=1&background=1")          # third: over the limit
++check("over the per-school limit the request is refused with a message, no job created",
++      r3.status_code == 302 and "/pdf-jobs/" not in r3.headers.get("Location", ""), r3.headers.get("Location"))
++check("...and the message says why", "already in progress" in html(admin.get(r3.headers.get("Location", "/dashboard"))), "")
++gate.set()
++check("queued jobs complete once the slow one is released", wait_for(lambda: all(admin.get(f"/pdf-jobs/{j}/status").get_json()["status"] == "done" for j in (sjob, j2))))
++A.build_class_results_pdf = real_builder
++store.max_active = 3
++
++# ------------------------------------------------------------------ 6. same-site 'back' links only
++page = admin.get(f"/pdf-jobs/{job}?back=https://evil.example/")
++check("an off-site back link is ignored", "evil.example" not in html(page))
++check("the 'Prepare in background' button appears on the class results page", "background=1" in html(admin.get("/class/1/results?term_id=1")))
++check("the 'Prepare in background' button appears on the broadsheet page", "background=1" in html(admin.get("/broadsheet/1?term_id=1")))
++
++print(f"\n{PASS} checks passed, {len(FAIL)} failed")
++sys.exit(1 if FAIL else 0)
+diff --git a/tests/test_sqlite_hardening.py b/tests/test_sqlite_hardening.py
+new file mode 100644
+index 0000000..cb09f71
+--- /dev/null
++++ b/tests/test_sqlite_hardening.py
+@@ -0,0 +1,504 @@
++"""Unit tests for sqlite_ops (WAL, busy_timeout, lock retry, atomic backups) and pdf_jobs (background PDF queue).
++No Flask app is imported; every test uses its own temporary folder."""
++import io
++import os
++import sqlite3
++import sys
++import tempfile
++import threading
++import time
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++
++import pdf_jobs  # noqa: E402
++import sqlite_ops as ops  # noqa: E402
++
++
++def tmp():
++    return tempfile.mkdtemp(prefix="hardening_")
++
++
++def make_db(path, rows=3, wal=True):
++    c = sqlite3.connect(path)
++    ops.configure_connection(c, wal=wal)
++    c.execute("CREATE TABLE IF NOT EXISTS schools (id INTEGER PRIMARY KEY, name TEXT)")
++    c.execute("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, v TEXT)")
++    for i in range(rows):
++        c.execute("INSERT INTO t(v) VALUES (?)", (f"row{i}",))
++    c.execute("INSERT INTO schools(name) VALUES ('S')")
++    c.commit()
++    return c
++
++
++# ------------------------------------------------------------------------------------------ settings
++def test_wal_busy_timeout_and_safe_pragmas_are_applied():
++    d = tmp()
++    c = sqlite3.connect(os.path.join(d, "a.db"))
++    assert ops.configure_connection(c, wal=True, busy_ms=12345) == "wal"
++    assert c.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
++    assert c.execute("PRAGMA busy_timeout").fetchone()[0] == 12345
++    assert c.execute("PRAGMA synchronous").fetchone()[0] == 1                      # NORMAL
++    assert c.execute("PRAGMA journal_size_limit").fetchone()[0] == ops.JOURNAL_SIZE_LIMIT
++    assert c.execute("PRAGMA temp_store").fetchone()[0] == 2                       # MEMORY
++    assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 0                     # unchanged legacy behaviour
++    c.close()
++
++
++def test_wal_can_be_switched_off_and_is_not_forced_back_on():
++    d = tmp()
++    c = sqlite3.connect(os.path.join(d, "a.db"))
++    assert ops.configure_connection(c, wal=False) == "delete"
++    assert c.execute("PRAGMA synchronous").fetchone()[0] == 2                      # FULL stays in rollback-journal mode
++    c.close()
++
++
++def test_wal_policy_from_environment():
++    assert ops.wal_wanted({}) is True
++    assert ops.wal_wanted({"SQLITE_WAL": "0"}) is False
++    assert ops.wal_wanted({"SQLITE_WAL": "1", "PYTHONANYWHERE_DOMAIN": "x"}) is True
++    assert ops.wal_wanted({"PYTHONANYWHERE_DOMAIN": "eu.pythonanywhere.com"}) is False
++    assert ops.wal_wanted({"PYTHONANYWHERE_SITE": "x"}) is False
++
++
++def test_busy_timeout_is_clamped_and_falls_back_on_garbage():
++    assert ops.busy_timeout_ms({}) == 30000
++    assert ops.busy_timeout_ms({"SQLITE_BUSY_TIMEOUT_MS": "5000"}) == 5000
++    assert ops.busy_timeout_ms({"SQLITE_BUSY_TIMEOUT_MS": "1"}) == ops.BUSY_TIMEOUT_MIN_MS
++    assert ops.busy_timeout_ms({"SQLITE_BUSY_TIMEOUT_MS": "99999999"}) == ops.BUSY_TIMEOUT_MAX_MS
++    assert ops.busy_timeout_ms({"SQLITE_BUSY_TIMEOUT_MS": "abc"}) == 30000
++
++
++def test_readers_do_not_block_a_writer_in_wal_mode():
++    d = tmp()
++    path = os.path.join(d, "a.db")
++    w = make_db(path)
++    r = sqlite3.connect(path)
++    ops.configure_connection(r, wal=True, busy_ms=200)
++    r.execute("BEGIN")
++    r.execute("SELECT COUNT(*) FROM t").fetchall()                                 # an open read transaction
++    w.execute("INSERT INTO t(v) VALUES ('while-reading')")
++    w.commit()                                                                     # would fail/wait in rollback-journal mode
++    assert r.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 3                  # the reader keeps its snapshot
++    r.rollback()
++    assert r.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 4
++    r.close(); w.close()
++
++
++# ------------------------------------------------------------------------------------------ lock retry
++def locked():
++    return sqlite3.OperationalError("database is locked")
++
++
++def test_lock_errors_are_recognised_precisely():
++    assert ops.is_lock_error(locked())
++    assert ops.is_lock_error(sqlite3.OperationalError("database table is locked: students"))
++    assert not ops.is_lock_error(sqlite3.OperationalError("no such table: x"))
++    assert not ops.is_lock_error(ValueError("database is locked"))
++
++
++def test_retry_succeeds_after_transient_locks_with_growing_backoff():
++    calls, pauses = [], []
++
++    def flaky():
++        calls.append(1)
++        if len(calls) < 3:
++            raise locked()
++        return "saved"
++    assert ops.run_with_retry(flaky, sleep=pauses.append) == "saved"
++    assert len(calls) == 3 and len(pauses) == 2 and pauses[1] > 0
++
++
++def test_retry_gives_up_after_the_attempt_limit_and_raises_the_lock_error():
++    calls = []
++
++    def always():
++        calls.append(1)
++        raise locked()
++    try:
++        ops.run_with_retry(always, attempts=3, sleep=lambda s: None)
++        assert False
++    except sqlite3.OperationalError as exc:
++        assert ops.is_lock_error(exc)
++    assert len(calls) == 3
++
++
++def test_retry_never_repeats_other_errors():
++    calls = []
++
++    def broken():
++        calls.append(1)
++        raise sqlite3.OperationalError("no such column: nope")
++    try:
++        ops.run_with_retry(broken, sleep=lambda s: None)
++        assert False
++    except sqlite3.OperationalError:
++        pass
++    assert len(calls) == 1
++    calls.clear()
++
++    def bug():
++        calls.append(1)
++        raise KeyError("x")
++    try:
++        ops.run_with_retry(bug, sleep=lambda s: None)
++        assert False
++    except KeyError:
++        pass
++    assert len(calls) == 1
++
++
++def test_retry_respects_the_overall_deadline():
++    now = [0.0]
++    calls = []
++
++    def always():
++        calls.append(1)
++        now[0] += 30
++        raise locked()
++    try:
++        ops.run_with_retry(always, attempts=10, deadline_s=45, sleep=lambda s: None, clock=lambda: now[0])
++        assert False
++    except sqlite3.OperationalError:
++        pass
++    assert len(calls) == 2                                                         # stopped by time, not by attempts
++
++
++def test_decorator_preserves_metadata_and_arguments():
++    @ops.retry_on_lock
++    def view(a, b=2):
++        """doc"""
++        return a + b
++
++    @ops.retry_on_lock(attempts=2)
++    def view2(a):
++        return a
++    assert view.__name__ == "view" and view.__doc__ == "doc" and view(1, b=5) == 6 and view2(7) == 7
++    assert view.retries_on_lock is True and view2.retries_on_lock is True
++
++
++def test_real_writer_contention_is_cleared_by_retry():
++    d = tmp()
++    path = os.path.join(d, "a.db")
++    make_db(path).close()
++    holder = sqlite3.connect(path, check_same_thread=False)                        # committed from a timer thread below
++    ops.configure_connection(holder, wal=True)
++    holder.execute("BEGIN IMMEDIATE")
++    holder.execute("INSERT INTO t(v) VALUES ('held')")
++    release = threading.Timer(0.5, holder.commit)
++    release.start()
++
++    def write():
++        c = sqlite3.connect(path)
++        ops.configure_connection(c, wal=True, busy_ms=100)                         # gives up after 100 ms each time
++        try:
++            c.execute("INSERT INTO t(v) VALUES ('retried')")
++            c.commit()
++        finally:
++            c.close()
++    try:
++        write()                                                                    # while the lock is held: must fail
++        assert False, "expected a lock error"
++    except sqlite3.OperationalError as exc:
++        assert ops.is_lock_error(exc)
++    release.join()                                                                 # first hold released
++    holder.execute("BEGIN IMMEDIATE"); holder.execute("INSERT INTO t(v) VALUES ('held2')")
++    threading.Timer(0.4, holder.commit).start()
++    ops.run_with_retry(write, attempts=8, base_delay=0.1, deadline_s=20)
++    rows = [r[0] for r in sqlite3.connect(path).execute("SELECT v FROM t")]
++    assert "retried" in rows and "held" in rows and "held2" in rows
++    holder.close()
++
++
++# ------------------------------------------------------------------------------------------ backups
++def test_backup_is_verified_atomic_and_leaves_no_partial_file():
++    d = tmp()
++    src = make_db(os.path.join(d, "live.db"), rows=50)
++    src.execute("INSERT INTO t(v) VALUES ('only-in-wal')")                         # committed, still in the -wal file
++    src.commit()
++    target = os.path.join(d, "backups", "school-1.db")
++    info = ops.safe_backup(os.path.join(d, "live.db"), target)
++    assert info["integrity"] == "ok" and os.path.exists(target) and info["bytes"] > 0
++    assert not [f for f in os.listdir(os.path.dirname(target)) if f.endswith((".partial", "-wal", "-shm", "-journal"))]
++    b = sqlite3.connect(target)
++    assert b.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 51
++    assert b.execute("SELECT v FROM t WHERE v='only-in-wal'").fetchone() is not None
++    assert b.execute("PRAGMA journal_mode").fetchone()[0] == "delete"              # one self-contained file
++    b.close(); src.close()
++
++
++def test_backup_refuses_to_overwrite_an_existing_file():
++    d = tmp()
++    make_db(os.path.join(d, "live.db")).close()
++    target = os.path.join(d, "b.db")
++    Path(target).write_bytes(b"precious")
++    try:
++        ops.safe_backup(os.path.join(d, "live.db"), target)
++        assert False
++    except FileExistsError:
++        pass
++    assert Path(target).read_bytes() == b"precious"
++
++
++def test_failed_content_check_discards_the_backup_completely():
++    d = tmp()
++    make_db(os.path.join(d, "live.db")).close()
++    target = os.path.join(d, "b.db")
++    try:
++        ops.safe_backup(os.path.join(d, "live.db"), target, check=lambda p: "not a school database")
++        assert False
++    except RuntimeError as exc:
++        assert "discarded" in str(exc)
++    assert os.listdir(d) == ["live.db"] or sorted(f for f in os.listdir(d) if not f.startswith("live.db")) == []
++
++
++def test_crash_during_the_final_rename_leaves_nothing_behind():
++    d = tmp()
++    make_db(os.path.join(d, "live.db")).close()
++    target = os.path.join(d, "b.db")
++    real = os.replace
++
++    def boom(a, b):
++        raise OSError("disk vanished")
++    os.replace = boom
++    try:
++        try:
++            ops.safe_backup(os.path.join(d, "live.db"), target)
++            assert False
++        except OSError:
++            pass
++    finally:
++        os.replace = real
++    assert not os.path.exists(target) and not os.path.exists(target + ".partial")
++
++
++def test_backup_of_a_missing_database_fails_cleanly():
++    d = tmp()
++    try:
++        ops.safe_backup(os.path.join(d, "nope.db"), os.path.join(d, "b.db"))
++        assert False
++    except FileNotFoundError:
++        pass
++    assert not os.listdir(d)                                                       # no empty "backup", no stray database
++
++
++def test_backup_taken_while_writers_are_active_is_consistent():
++    d = tmp()
++    path = os.path.join(d, "live.db")
++    make_db(path, rows=2000).close()
++    stop, errors, written = threading.Event(), [], []
++
++    def writer():
++        c = sqlite3.connect(path)
++        ops.configure_connection(c, wal=True, busy_ms=20000)
++        try:
++            while not stop.is_set():
++                c.execute("INSERT INTO t(v) VALUES ('w')")
++                c.commit()
++                written.append(1)
++                time.sleep(0.001)
++        except Exception as exc:                                                   # pragma: no cover
++            errors.append(exc)
++        finally:
++            c.close()
++    th = threading.Thread(target=writer)
++    th.start()
++    try:
++        time.sleep(0.1)
++        info = ops.safe_backup(path, os.path.join(d, "b.db"), pages=16, pause_s=0.001)
++    finally:
++        stop.set(); th.join()
++    assert not errors and info["integrity"] == "ok" and written
++    b = sqlite3.connect(os.path.join(d, "b.db"))
++    assert b.execute("SELECT COUNT(*) FROM t").fetchone()[0] >= 2000
++    b.close()
++
++
++def test_prune_keeps_the_newest_and_ignores_partial_files():
++    d = tmp()
++    for i in range(1, 6):
++        Path(d, f"school-2026010{i}.db").write_bytes(b"x")
++    Path(d, "school-20260106.db.partial").write_bytes(b"x")
++    Path(d, "pre-restore-1.db").write_bytes(b"x")
++    removed = ops.prune_backups(d, "school-", ".db", 2)
++    assert removed == ["school-20260101.db", "school-20260102.db", "school-20260103.db"]
++    assert sorted(os.listdir(d)) == ["pre-restore-1.db", "school-20260104.db", "school-20260105.db", "school-20260106.db.partial"]
++    assert ops.prune_backups(d, "school-", ".db", 0) == []
++
++
++def test_stale_partials_are_cleaned_but_fresh_ones_survive():
++    d = tmp()
++    old, new = Path(d, "a.db.partial"), Path(d, "b.db.partial")
++    old.write_bytes(b"x"); new.write_bytes(b"x")
++    os.utime(old, (time.time() - 7200, time.time() - 7200))
++    assert ops.remove_stale_partials(d) == ["a.db.partial"] and new.exists()
++
++
++def test_backup_scripts_use_the_safe_path_and_restore_removes_wal_sidecars():
++    import db, backup_db, local_backup
++    d = tmp()
++    old = (db.INSTANCE_DIR, db.DB_PATH)
++    db.INSTANCE_DIR, db.DB_PATH = d, os.path.join(d, "school.db")
++    try:
++        c = make_db(db.DB_PATH, rows=5)
++        c.execute("DROP TABLE schools"); c.execute("CREATE TABLE schools (id INTEGER PRIMARY KEY, name TEXT)")
++        c.execute("INSERT INTO schools(name) VALUES ('Alpha')"); c.commit()
++        path, schools = backup_db.make_backup(os.path.join(d, "out"), keep=2)
++        assert schools == 1 and os.path.exists(path)
++        local = local_backup.make_backup(keep=2, include_files=False)
++        assert os.path.exists(local) and local_backup.verify(local)
++        c.execute("INSERT INTO t(v) VALUES ('after-backup')"); c.commit()
++        assert os.path.exists(db.DB_PATH + "-wal")                                  # WAL sidecar exists while the DB is open
++        c.close()
++        safety = local_backup.restore_backup(os.path.basename(local))
++        assert safety and os.path.exists(safety)
++        assert not os.path.exists(db.DB_PATH + "-wal") and not os.path.exists(db.DB_PATH + "-shm")
++        r = sqlite3.connect(db.DB_PATH)
++        assert r.execute("SELECT COUNT(*) FROM t WHERE v='after-backup'").fetchone()[0] == 0     # rolled back to the snapshot
++        r.close()
++        for _ in range(3):
++            time.sleep(1.05)
++            backup_db.make_backup(os.path.join(d, "out"), keep=2)
++        assert len([f for f in os.listdir(os.path.join(d, "out")) if f.endswith(".db")]) == 2
++    finally:
++        db.INSTANCE_DIR, db.DB_PATH = old
++
++
++# ------------------------------------------------------------------------------------------ pdf jobs
++PDF = b"%PDF-1.4\n%fake\n"
++
++
++def store(**kw):
++    return pdf_jobs.PdfJobStore(os.path.join(tmp(), "jobs"), **kw)
++
++
++def test_job_ids_are_validated_before_touching_the_file_system():
++    s = store()
++    for bad in ("../etc/passwd", "a/b", "short", "x" * 41, "", None, 5, "id with space......."):
++        assert s.read(bad) is None and not s.valid_id(bad)
++
++
++def test_job_lifecycle_and_ownership():
++    s = store()
++    job = s.create(kind="class_results", school_id=7, user_id=11, filename="r.pdf")
++    assert job["status"] == "queued" and s.valid_id(job["id"]) and len(job["id"]) >= 20
++    assert s.owned_by(job["id"], 7, 11)["id"] == job["id"]
++    assert s.owned_by(job["id"], 8, 11) is None                                    # another school
++    assert s.owned_by(job["id"], 7, 12) is None                                    # another user
++    view = pdf_jobs.public_view(s.read(job["id"]))
++    assert set(view) == {"id", "status", "filename", "kind", "bytes", "error"} and "school_id" not in view
++
++
++def test_inline_runner_writes_the_pdf_and_marks_done():
++    s = store()
++    r = pdf_jobs.PdfJobRunner(s, inline=True)
++    job = s.create(kind="k", school_id=1, user_id=1, filename="r.pdf")
++    r.submit(job, lambda: io.BytesIO(PDF))
++    done = s.read(job["id"])
++    assert done["status"] == "done" and done["bytes"] == len(PDF) and Path(s.pdf_path(job["id"])).read_bytes() == PDF
++    assert not [f for f in os.listdir(s.dir) if f.endswith(".tmp")]
++
++
++def test_context_wrapper_is_used_around_the_render():
++    s = store()
++    seen = []
++    r = pdf_jobs.PdfJobRunner(s, inline=True)
++    job = s.create(kind="k", school_id=1, user_id=1, filename="r.pdf")
++    r.submit(job, lambda: seen.append("render") or PDF, context=lambda fn: (seen.append("enter"), fn())[1])
++    assert seen == ["enter", "render"] and s.read(job["id"])["status"] == "done"
++
++
++def test_render_errors_and_non_pdf_output_fail_the_job_but_not_the_worker():
++    s = store()
++    r = pdf_jobs.PdfJobRunner(s, inline=True)
++    a = s.create(kind="k", school_id=1, user_id=1, filename="a.pdf")
++    r.submit(a, lambda: (_ for _ in ()).throw(RuntimeError("chromium crashed")))
++    b = s.create(kind="k", school_id=1, user_id=1, filename="b.pdf")
++    r.submit(b, lambda: b"<html>not a pdf</html>")
++    c = s.create(kind="k", school_id=1, user_id=1, filename="c.pdf")
++    r.submit(c, lambda: PDF)
++    assert s.read(a["id"])["status"] == "failed" and "chromium crashed" in s.read(a["id"])["error"]
++    assert s.read(b["id"])["status"] == "failed" and not os.path.exists(s.pdf_path(b["id"]))
++    assert s.read(c["id"])["status"] == "done"
++    assert pdf_jobs.public_view(s.read(a["id"]))["error"]                          # the user is told why
++
++
++def test_threaded_runner_completes_in_the_background_and_limits_concurrency():
++    s = store()
++    r = pdf_jobs.PdfJobRunner(s, workers=1)
++    gate, running, peak = threading.Event(), [0], [0]
++
++    def slow():
++        running[0] += 1; peak[0] = max(peak[0], running[0])
++        gate.wait(5)
++        running[0] -= 1
++        return PDF
++    jobs = [s.create(kind="k", school_id=i, user_id=1, filename=f"{i}.pdf") for i in range(3)]
++    for j in jobs:
++        r.submit(j, slow)
++    time.sleep(0.2)
++    assert s.read(jobs[0]["id"])["status"] == "running" and s.read(jobs[1]["id"])["status"] == "queued"
++    gate.set()
++    for _ in range(100):
++        if all(s.read(j["id"])["status"] == "done" for j in jobs):
++            break
++        time.sleep(0.05)
++    assert all(s.read(j["id"])["status"] == "done" for j in jobs) and peak[0] == 1
++
++
++def test_per_school_active_job_limit():
++    s = store(max_active_per_school=2)
++    s.create(kind="k", school_id=1, user_id=1, filename="1.pdf")
++    s.create(kind="k", school_id=1, user_id=2, filename="2.pdf")
++    try:
++        s.create(kind="k", school_id=1, user_id=3, filename="3.pdf")
++        assert False
++    except pdf_jobs.TooManyJobs:
++        pass
++    assert s.create(kind="k", school_id=2, user_id=1, filename="x.pdf")["status"] == "queued"   # other schools unaffected
++
++
++def test_finished_jobs_do_not_count_toward_the_limit():
++    s = store(max_active_per_school=1)
++    r = pdf_jobs.PdfJobRunner(s, inline=True)
++    for _ in range(3):
++        j = s.create(kind="k", school_id=1, user_id=1, filename="x.pdf")
++        r.submit(j, lambda: PDF)
++
++
++def test_interrupted_jobs_are_reported_failed_instead_of_polling_forever():
++    now = [1000.0]
++    s = store(stale_s=60, clock=lambda: now[0])
++    job = s.create(kind="k", school_id=1, user_id=1, filename="x.pdf")
++    now[0] += 30
++    assert s.read(job["id"])["status"] == "queued"
++    now[0] += 120
++    stale = s.read(job["id"])
++    assert stale["status"] == "failed" and "interrupted" in stale["error"]
++    assert s.active_count(1) == 0                                                  # and it frees the school's slot
++
++
++def test_expired_jobs_and_files_are_removed():
++    now = [1000.0]
++    s = store(ttl_s=100, clock=lambda: now[0])
++    job = s.create(kind="k", school_id=1, user_id=1, filename="x.pdf")
++    Path(s.pdf_path(job["id"])).write_bytes(PDF)
++    for f in os.listdir(s.dir):
++        os.utime(os.path.join(s.dir, f), (now[0] - 500, now[0] - 500))
++    assert sorted(s.cleanup()) == sorted([f"{job['id']}.json", f"{job['id']}.pdf"]) and s.read(job["id"]) is None
++
++
++def test_job_state_writes_are_atomic_and_leave_no_tmp_files():
++    s = store()
++    job = s.create(kind="k", school_id=1, user_id=1, filename="x.pdf")
++    for _ in range(20):
++        s.update(job["id"], status="running")
++    assert not [f for f in os.listdir(s.dir) if f.endswith(".tmp")]
++
++
++def test_env_int_parsing():
++    assert pdf_jobs._int_env({}, "X", 3, 1, 9) == 3
++    assert pdf_jobs._int_env({"X": "7"}, "X", 3, 1, 9) == 7
++    assert pdf_jobs._int_env({"X": "70"}, "X", 3, 1, 9) == 9
++    assert pdf_jobs._int_env({"X": "zzz"}, "X", 3, 1, 9) == 3
+diff --git a/tests/test_sqlite_hardening_behavior.py b/tests/test_sqlite_hardening_behavior.py
+new file mode 100644
+index 0000000..23048f0
+--- /dev/null
++++ b/tests/test_sqlite_hardening_behavior.py
+@@ -0,0 +1,11 @@
++"""Runs the SQLite-hardening / background-PDF end-to-end scenarios in a separate process (fresh database)."""
++import subprocess
++import sys
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++def test_sqlite_hardening_end_to_end_scenarios():
++    proc = subprocess.run([sys.executable, str(ROOT / "tests" / "sqlite_hardening_scenarios.py")], capture_output=True, text=True, timeout=900)
++    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-2000:]
+-- 
+2.43.0
+

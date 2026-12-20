@@ -1,0 +1,366 @@
+From 7dcb38766d510955f5f659e7bf1558e588625f0d Mon Sep 17 00:00:00 2001
+From: My School Hub <dev@myschoolhub.invalid>
+Date: Wed, 2 Dec 2026 01:53:17 +0000
+Subject: [PATCH 3/5] PostgreSQL: fix four runtime incompatibilities found in
+ the application integration audit
+
+- pg_runtime/postgres_dbapi.py
+  * BEGIN IMMEDIATE (17 call sites) is no longer a syntax error on PostgreSQL: it maps to a
+    transaction-scoped advisory lock, keeping SQLite's one-writer-at-a-time guarantee
+  * close() now rolls back uncommitted work before returning the connection to the pool.
+    psycopg_pool's connection() context COMMITS on a clean exit, so a route that returned early
+    without commit() would have persisted partial writes (SQLite discards them)
+- app.py
+  * SELECT last_insert_rowid() (5 timetable/schedule sites) -> insert_execute(...).lastrowid
+  * COLLATE NOCASE (1 billing query) -> LOWER(a)=LOWER(b)
+- tests: adapter behaviour (close/rollback, BEGIN translation) and a source guard that fails if
+  PostgreSQL-incompatible SQL returns to request-time code
+- docs/postgres/PARITY_AND_INTEGRATION_REPORT.md: the five WARN and eleven INFO parity findings
+  classified, remaining gaps (GROUP BY, LIKE case sensitivity, text/integer id comparisons)
+
+SQLite behaviour is unchanged.
+---
+ app.py                                        |  14 +--
+ .../postgres/PARITY_AND_INTEGRATION_REPORT.md |  60 ++++++++++
+ pg_runtime/postgres_dbapi.py                  |  52 ++++++++-
+ .../test_postgres_runtime_integration.py      | 103 ++++++++++++++++++
+ 4 files changed, 218 insertions(+), 11 deletions(-)
+ create mode 100644 docs/postgres/PARITY_AND_INTEGRATION_REPORT.md
+ create mode 100644 tests/postgres/test_postgres_runtime_integration.py
+
+diff --git a/app.py b/app.py
+index e2c6eb2..4d14f4a 100644
+--- a/app.py
++++ b/app.py
+@@ -6335,7 +6335,7 @@ def timetable_setup():
+                 mode=request.form.get("mode","skip")
+                 tmpl=conn.execute("SELECT id FROM schedule_templates WHERE school_id=? AND tenant_id=? ORDER BY is_default DESC,id LIMIT 1",(sid,tid)).fetchone()
+                 if not tmpl:
+-                    conn.execute("INSERT INTO schedule_templates(tenant_id,school_id,name,is_default,status) VALUES(?,?,?,?,?)",(tid,sid,"Standard School Schedule",1,"active")); tmpl=conn.execute("SELECT last_insert_rowid() id").fetchone()
++                    tmpl={"id":insert_execute(conn,"INSERT INTO schedule_templates(tenant_id,school_id,name,is_default,status) VALUES(?,?,?,?,?)",(tid,sid,"Standard School Schedule",1,"active")).lastrowid}
+                 applied,skipped=[],[]
+                 for d in days:
+                     existing=conn.execute("SELECT id FROM schedule_slots WHERE day_id=? AND school_id=? AND is_active=1",(d["id"],sid)).fetchall()
+@@ -6364,7 +6364,7 @@ def timetable_setup():
+                 if overlap: raise ValueError("Schedule slots on the same day cannot overlap.")
+                 tmpl=conn.execute("SELECT id FROM schedule_templates WHERE school_id=? AND tenant_id=? ORDER BY is_default DESC,id LIMIT 1",(sid,tid)).fetchone()
+                 if not tmpl:
+-                    conn.execute("INSERT INTO schedule_templates(tenant_id,school_id,name,is_default,status) VALUES(?,?,?,?,?)",(tid,sid,"Standard School Schedule",1,"active")); tmpl=conn.execute("SELECT last_insert_rowid() id").fetchone()
++                    tmpl={"id":insert_execute(conn,"INSERT INTO schedule_templates(tenant_id,school_id,name,is_default,status) VALUES(?,?,?,?,?)",(tid,sid,"Standard School Schedule",1,"active")).lastrowid}
+                 sh,sm=map(int,st.split(":")); eh,em=map(int,et.split(":")); duration=(eh*60+em)-(sh*60+sm)
+                 maxno=conn.execute("SELECT COALESCE(MAX(slot_number),0) n FROM schedule_slots WHERE day_id=?",(day_id,)).fetchone()["n"]
+                 conn.execute("INSERT INTO schedule_slots(tenant_id,school_id,academic_session_id,term_id,day_id,schedule_template_id,slot_number,slot_name,slot_type,start_time,end_time,duration_minutes,is_active,is_fixed,allows_timetable_entry) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)",(tid,sid,session_id,term_id,day_id,tmpl["id"],maxno+1,name,typ,st,et,duration,0 if typ=="TEACHING" else 1,1 if typ=="TEACHING" else 0))
+@@ -6410,9 +6410,8 @@ def timetable_generate():
+         session_id=session_row["session_id"] if session_row else None; term_id=session_row["term_id"] if session_row else None
+         tt_type=conn.execute("SELECT id FROM timetable_types_v2 WHERE school_id=? AND tenant_id=? AND type_code='REGULAR' LIMIT 1",(sid,tid)).fetchone()
+         if not tt_type:
+-            conn.execute("INSERT INTO timetable_types_v2(tenant_id,school_id,name,type_code,description) VALUES(?,?,?,?,?)",(tid,sid,'Regular Academic Timetable','REGULAR','Standard academic timetable')); tt_type=conn.execute("SELECT last_insert_rowid() id").fetchone()
+-        conn.execute("INSERT INTO timetable_versions_v2(tenant_id,school_id,academic_session_id,term_id,timetable_type_id,version_number,status,validation_status,is_current,created_by) VALUES(?,?,?,?,?,?,?,?,?,?)",(tid,sid,session_id,term_id,tt_type["id"],current+1,"DRAFT","PENDING",1,session.get("user_id")))
+-        vid=conn.execute("SELECT last_insert_rowid() id").fetchone()["id"]
++            tt_type={"id":insert_execute(conn,"INSERT INTO timetable_types_v2(tenant_id,school_id,name,type_code,description) VALUES(?,?,?,?,?)",(tid,sid,'Regular Academic Timetable','REGULAR','Standard academic timetable')).lastrowid}
++        vid=insert_execute(conn,"INSERT INTO timetable_versions_v2(tenant_id,school_id,academic_session_id,term_id,timetable_type_id,version_number,status,validation_status,is_current,created_by) VALUES(?,?,?,?,?,?,?,?,?,?)",(tid,sid,session_id,term_id,tt_type["id"],current+1,"DRAFT","PENDING",1,session.get("user_id"))).lastrowid
+         created=_tt_generate_greedy(conn,vid); errors,warnings=_tt_validate(conn,vid)
+         conn.execute("UPDATE timetable_versions_v2 SET status='VALIDATED' WHERE id=? AND validation_status='PASSED'",(vid,)); conn.commit(); conn.close(); flash(f"Generated draft version {current+1} with {created} lesson(s)." + (f" {len(errors)} blocking issue(s) remain." if errors else " Validation passed."),"success" if not errors else "error"); return redirect(url_for("timetable_version",version_id=vid))
+     req_count=conn.execute("SELECT COUNT(*) n FROM class_subject_requirements_v2 WHERE school_id=? AND tenant_id=? AND status='active'",(sid,tid)).fetchone()["n"]; slot_count=conn.execute("SELECT COUNT(*) n FROM schedule_slots WHERE school_id=? AND tenant_id=? AND is_active=1",(sid,tid)).fetchone()["n"]; teacher_count=conn.execute("SELECT COUNT(*) n FROM class_subjects cs JOIN classes c ON c.id=cs.class_id WHERE c.school_id=? AND cs.teacher_id IS NOT NULL",(sid,)).fetchone()["n"]; room_count=conn.execute("SELECT COUNT(*) n FROM timetable_rooms_v2 WHERE school_id=? AND tenant_id=? AND status='active'",(sid,tid)).fetchone()["n"]
+@@ -6537,8 +6536,7 @@ def timetable_revision(version_id):
+     conn=get_db(); v=_tt_version(conn,version_id)
+     if not v: conn.close(); flash("Timetable version not found.","error"); return redirect(url_for("timetable_hub"))
+     new_no=conn.execute("SELECT COALESCE(MAX(version_number),0)+1 n FROM timetable_versions_v2 WHERE school_id=? AND tenant_id=?",(current_school_id(),_tt_tenant(conn))).fetchone()["n"]
+-    conn.execute("INSERT INTO timetable_versions_v2(tenant_id,school_id,academic_session_id,term_id,timetable_type_id,version_number,status,validation_status,is_current,parent_version_id,created_by,revision_reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",(_tt_tenant(conn),current_school_id(),v["academic_session_id"],v["term_id"],v["timetable_type_id"],new_no,"DRAFT","PENDING",1,version_id,session.get("user_id"),request.form.get("reason","").strip()))
+-    nid=conn.execute("SELECT last_insert_rowid() id").fetchone()["id"]
++    nid=insert_execute(conn,"INSERT INTO timetable_versions_v2(tenant_id,school_id,academic_session_id,term_id,timetable_type_id,version_number,status,validation_status,is_current,parent_version_id,created_by,revision_reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",(_tt_tenant(conn),current_school_id(),v["academic_session_id"],v["term_id"],v["timetable_type_id"],new_no,"DRAFT","PENDING",1,version_id,session.get("user_id"),request.form.get("reason","").strip())).lastrowid
+     rows=conn.execute("SELECT day_id,slot_id,class_id,arm_id,subject_id,teacher_id,room_id,entry_type,is_fixed FROM timetable_entries_v2 WHERE timetable_version_id=?",(v["id"],)).fetchall()
+     for r in rows: conn.execute("INSERT INTO timetable_entries_v2(tenant_id,school_id,timetable_version_id,day_id,slot_id,class_id,arm_id,subject_id,teacher_id,room_id,entry_type,is_fixed) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",(_tt_tenant(conn),current_school_id(),nid,*r))
+     conn.commit(); conn.close(); flash(f"Revision {new_no} created.","success"); return redirect(url_for("timetable_version",version_id=nid))
+@@ -10489,7 +10487,7 @@ def _run_billing_email_notifications(conn, now=None):
+         FROM billing_notification_events e
+         JOIN schools s ON s.id=e.school_id
+         JOIN notifications n ON n.school_id=e.school_id AND n.target_role='admin'
+-             AND n.title=e.event_key COLLATE NOCASE
++             AND LOWER(n.title)=LOWER(e.event_key)
+         WHERE 1=0
+     """).fetchall()
+     # The notification table has no event-key foreign key, so match by event creation time
+diff --git a/docs/postgres/PARITY_AND_INTEGRATION_REPORT.md b/docs/postgres/PARITY_AND_INTEGRATION_REPORT.md
+new file mode 100644
+index 0000000..16f2de1
+--- /dev/null
++++ b/docs/postgres/PARITY_AND_INTEGRATION_REPORT.md
+@@ -0,0 +1,60 @@
++# PostgreSQL parity warnings and application-integration report (v150d)
++
++Basis: live Neon run PASS (PG 18.7, psycopg 3.3.9, 88/88 migrations, parity ERROR 0 / WARN 5 / INFO 11).
++Evidence here is offline (static parity, fake-pool unit tests, SQLite scenario tests). No live PostgreSQL was
++available when this report was written, so application workflows have NOT been executed against PostgreSQL.
++
++## 1. The five WARN findings
++| # | Object | SQLite | PostgreSQL | Verdict | Action |
++|---|---|---|---|---|---|
++| 1 | result_display_settings.school_id | INTEGER PRIMARY KEY (rowid alias) | plain INTEGER PK, no identity | Accepted | Key is the school id, 1:1 with schools; every insert (db.py) supplies it. No change. |
++| 2 | school_ai_settings.school_id | same | same | Accepted | Insert in app.py / db.py supplies school_id. No change. |
++| 3 | student_ai_consent.student_id | same | same | Accepted | Key is the student id; insert supplies it. No change. |
++| 4 | security_events.created_at | DEFAULT CURRENT_TIMESTAMP -> `YYYY-MM-DD HH:MM:SS` | DEFAULT UTC `YYYY-MM-DDTHH:MM:SSZ` | Accepted difference, one migration caveat | New rows are consistent on PG. Rows copied from SQLite keep the space format; string-sorting a merged feed would order same-day items wrongly. Normalise on data copy (see section 6). Do not change the PG default. |
++| 5 | skill_traits FK school_id -> schools.id | The effective SQLite table (rebuilt in db.py) has NO FK | FK present (from schema.sql) | Accepted, stricter | Verified both school-deletion paths (app.py) delete skill_traits before schools, so the FK cannot block them. Keep it; it strengthens tenant integrity. |
++
++## 2. INFO findings
++Static run lists 10 (the live run reports 11; the 11th is a live-catalog-only item and its text was not in the
++material available for this report - take it from parity.md / the JSON written by the live run).
++- schema_steps: deliberately not ported (Stage 117) - by design.
++- 7 expression-index notes (custom_fields, result_custom_fields, school_custom_info, students email, users staff_id,
++  lower(username), lower(email)): existence checked, expression text not compared - cosmetic, covered by uniqueness tests.
++- trigger_names_ok: every source trigger has a PG counterpart (PG names carry `_pg`; sync defaults+touch are merged
++  into one `*_sync_timestamp` trigger).
++- trigger_counts 158 vs 162: net +4 on PG; bodies are not compared by the tool and the 4 were not attributed one by one.
++
++## 3. Integration gaps found and fixed in this pass
++| Gap | Effect on PG | Fix |
++|---|---|---|
++| `BEGIN IMMEDIATE` (17 call sites in app.py, v61/v62, profile_routes) | syntax error -> route failure | Adapter maps it to a transaction-scoped advisory lock (same single-writer guarantee SQLite gave); plain/DEFERRED BEGIN is a no-op |
++| `close()` returned the connection through psycopg_pool's context, which COMMITS on clean exit | Early-return routes would persist uncommitted writes (SQLite discards them) | close() rolls back uncommitted work first (skipped when nothing is pending) |
++| `SELECT last_insert_rowid()` (5 sites, timetable/schedule code in app.py) | function does not exist | Replaced with insert_execute(...).lastrowid (RETURNING id on PG) |
++| `COLLATE NOCASE` (1 site, billing reminder query) | collation "nocase" does not exist | LOWER(a)=LOWER(b) |
++
++## 4. Remaining gaps (not changed - need a live PostgreSQL to verify safely)
++- 28 queries use GROUP BY; PostgreSQL rejects non-aggregated selected columns that SQLite tolerates. Needs a live run.
++- 6 LIKE sites (v61 people search, profile custom fields, announcements): SQLite LIKE is case-insensitive, PG's is not.
++  Move to ILIKE or LOWER() per site after testing.
++- Boolean/integer and TEXT tenant_id vs INTEGER id comparisons (74 candidates in the audit) can raise type errors on PG.
++- SQLite-only code remains in db.py migrations (intentionally skipped on PG), local_backup.py and backup_db.py
++  (SQLite file backups). PG needs provider backups (Neon branches / pg_dump).
++- Tenant isolation on PG is enforced by the stamp/immutability triggers plus per-query school_id filters; there is no
++  row-level security. That matches SQLite behaviour; RLS would be an additive hardening.
++- Offline sync: server-side sync_changes/sync_conflicts writes use insert_execute and are covered by the live probe
++  (ON CONFLICT upsert). Browser IndexedDB and SQLite paths are untouched by this change.
++
++## 5. Tests
++- tests/postgres: 846 passed, 0 failed, 14 skipped (skips are fixture-based tests the offline runner cannot supply).
++- New: tests/postgres/test_postgres_runtime_integration.py (15 tests: close/rollback, BEGIN translation, source guard).
++- SQLite end-to-end scenarios v60-v79 and v149, online-first stability: all pass. Pre-existing and unrelated:
++  test_rbac_system_fixes::test_production_navigation_is_merged_and_renamed fails identically on v150c.
++- Not run: any workflow against live PostgreSQL (auth, students/staff, attendance, scores, results, publication,
++  broadsheets, audit); pytest itself was unavailable offline, so a small compatible runner executed the suites.
++
++## 6. Production requirements
++1. Run the application smoke workflows on the Neon schema (not `public`) with DATABASE_URL set before any cut-over.
++2. Resolve section-4 items (GROUP BY, LIKE, type comparisons) from that run.
++3. Size PG_POOL_MAX_SIZE x worker count below the Neon connection limit (use the pooled endpoint; prepare_threshold=0 is already set).
++4. Normalise SQLite timestamps (`created_at` etc.) to ISO-8601 when copying data; verify row counts per tenant.
++5. Replace SQLite file backups with Neon branch/pg_dump backups; keep file storage (R2) settings unchanged.
++6. Keep SQLite + IndexedDB offline mode as the field fallback; test sync replay against PG after cut-over.
+diff --git a/pg_runtime/postgres_dbapi.py b/pg_runtime/postgres_dbapi.py
+index 03321c4..6767a3b 100644
+--- a/pg_runtime/postgres_dbapi.py
++++ b/pg_runtime/postgres_dbapi.py
+@@ -112,6 +112,27 @@ def translate_insert_ignore(sql: str) -> str:
+     return rewritten.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+ 
+ 
++# SQLite's ``BEGIN IMMEDIATE`` takes the single write lock up front; the application uses it to serialise
++# check-then-write sequences.  PostgreSQL rejects the syntax (and psycopg already opened a transaction), so the
++# adapter maps it to a transaction-scoped advisory lock: released automatically on COMMIT/ROLLBACK, and it keeps
++# the same "one such writer at a time" guarantee the SQLite code was written against.
++BEGIN_WRITE_LOCK_KEY = 7261000000001
++_BEGIN_RE = None
++
++
++def translate_begin(sql: str):
++    """Return ``None`` if ``sql`` is not a SQLite ``BEGIN [DEFERRED|IMMEDIATE|EXCLUSIVE] [TRANSACTION]``;
++    otherwise ``"lock"`` (IMMEDIATE/EXCLUSIVE) or ``"noop"`` (plain/DEFERRED)."""
++    global _BEGIN_RE
++    import re
++    if _BEGIN_RE is None:
++        _BEGIN_RE = re.compile(r"\s*BEGIN(?:\s+(DEFERRED|IMMEDIATE|EXCLUSIVE))?(?:\s+TRANSACTION)?\s*;?\s*$", re.I)
++    m = _BEGIN_RE.match(sql)
++    if not m:
++        return None
++    return "lock" if (m.group(1) or "").upper() in ("IMMEDIATE", "EXCLUSIVE") else "noop"
++
++
+ class PostgresCursorAdapter:
+     """Translate positional qmarks and supported SQLite insert idioms."""
+ 
+@@ -119,6 +140,13 @@ class PostgresCursorAdapter:
+         self._cursor = cursor
+ 
+     def execute(self, sql: str, params=None):
++        begin = translate_begin(sql)
++        if begin == "lock":
++            _run_db_operation(self._cursor.execute, "SELECT pg_advisory_xact_lock(%s)", (BEGIN_WRITE_LOCK_KEY,))
++            return self
++        if begin == "noop":
++            _run_db_operation(self._cursor.execute, "SELECT 1")
++            return self
+         sql = translate_insert_ignore(sql)
+         if params is None:
+             _run_db_operation(self._cursor.execute, sql)
+@@ -171,6 +199,7 @@ class PostgresConnectionAdapter:
+         self._connection_context = self._pool.connection()
+         self._connection = self._connection_context.__enter__()
+         self._closed = False
++        self._dirty = False   # statements issued since the last commit()/rollback()
+ 
+     def _ensure_open(self):
+         if self._closed:
+@@ -178,30 +207,47 @@ class PostgresConnectionAdapter:
+ 
+     def execute(self, sql: str, params=None):
+         self._ensure_open()
++        self._dirty = True
+         cursor = self._connection.cursor()
+         return PostgresCursorAdapter(cursor).execute(sql, params)
+ 
+     def executemany(self, sql: str, seq_of_params: Iterable):
+         self._ensure_open()
++        self._dirty = True
+         cursor = self._connection.cursor()
+         return PostgresCursorAdapter(cursor).executemany(sql, seq_of_params)
+ 
+     def cursor(self):
+         self._ensure_open()
++        self._dirty = True    # statements run through the returned cursor are not observable here
+         return PostgresCursorAdapter(self._connection.cursor())
+ 
+     def commit(self):
+         self._ensure_open()
+-        return _run_db_operation(self._connection.commit)
++        result = _run_db_operation(self._connection.commit)
++        self._dirty = False
++        return result
+ 
+     def rollback(self):
+         self._ensure_open()
+-        return _run_db_operation(self._connection.rollback)
++        result = _run_db_operation(self._connection.rollback)
++        self._dirty = False
++        return result
+ 
+     def close(self):
+         if not self._closed:
+             self._closed = True
+-            self._connection_context.__exit__(None, None, None)
++            try:
++                if not self._dirty:
++                    return
++                # sqlite3's close() DISCARDS uncommitted work, but psycopg_pool's connection() context COMMITS
++                # on a clean exit.  Roll back first so a route that returns early without commit() behaves the
++                # same on both backends (and any advisory lock from BEGIN IMMEDIATE is released).
++                self._connection.rollback()
++            except Exception:
++                pass  # broken connection: the pool discards it on return
++            finally:
++                self._connection_context.__exit__(None, None, None)
+ 
+     def executescript(self, _script):
+         raise NotImplementedError(
+diff --git a/tests/postgres/test_postgres_runtime_integration.py b/tests/postgres/test_postgres_runtime_integration.py
+new file mode 100644
+index 0000000..5738e1b
+--- /dev/null
++++ b/tests/postgres/test_postgres_runtime_integration.py
+@@ -0,0 +1,103 @@
++"""Adapter behaviours the SQLite-written routes rely on (offline, fake pool): close() must not commit,
++and SQLite's BEGIN IMMEDIATE must not reach PostgreSQL as a syntax error."""
++import pytest
++
++from pg_runtime.postgres_dbapi import (
++    BEGIN_WRITE_LOCK_KEY, PostgresConnectionAdapter, translate_begin)
++from test_postgres_dbapi import FakePool
++
++
++def test_close_without_commit_rolls_back_like_sqlite():
++    pool = FakePool()
++    conn = PostgresConnectionAdapter(pool=pool)
++    conn.execute("INSERT INTO t(a) VALUES (?)", (1,))
++    conn.close()                       # route returned early: nothing was committed
++    assert pool.conn.commits == 0
++    assert pool.conn.rollbacks == 1
++    assert pool.context.exits == 1
++
++
++def test_close_after_commit_does_not_roll_back_again():
++    pool = FakePool()
++    conn = PostgresConnectionAdapter(pool=pool)
++    conn.execute("INSERT INTO t(a) VALUES (?)", (1,))
++    conn.commit()
++    conn.close()
++    assert (pool.conn.commits, pool.conn.rollbacks) == (1, 0)
++
++
++def test_close_of_untouched_connection_costs_no_round_trip():
++    pool = FakePool()
++    PostgresConnectionAdapter(pool=pool).close()
++    assert (pool.conn.commits, pool.conn.rollbacks, pool.context.exits) == (0, 0, 1)
++
++
++def test_close_survives_a_broken_connection_and_still_returns_it_to_pool():
++    pool = FakePool()
++    conn = PostgresConnectionAdapter(pool=pool)
++    conn.execute("SELECT 1")
++    def boom(): raise RuntimeError("connection lost")
++    pool.conn.rollback = boom
++    conn.close()
++    assert pool.context.exits == 1
++
++
++@pytest.mark.parametrize("sql,kind", [
++    ("BEGIN IMMEDIATE", "lock"), ("begin immediate;", "lock"), ("  BEGIN EXCLUSIVE TRANSACTION ", "lock"),
++    ("BEGIN", "noop"), ("BEGIN DEFERRED", "noop"),
++    ("SELECT 1", None), ("BEGIN_X", None), ("UPDATE t SET a=1", None)])
++def test_translate_begin(sql, kind):
++    assert translate_begin(sql) == kind
++
++
++def test_begin_immediate_becomes_transaction_scoped_advisory_lock():
++    pool = FakePool()
++    conn = PostgresConnectionAdapter(pool=pool)
++    conn.execute("BEGIN IMMEDIATE")
++    calls = pool.conn.cursors[0].calls
++    assert calls == [("execute", "SELECT pg_advisory_xact_lock(%s)", (BEGIN_WRITE_LOCK_KEY,))]
++    conn.close()                       # releases the lock via rollback
++    assert pool.conn.rollbacks == 1
++
++
++def test_plain_sql_is_untouched_by_begin_translation():
++    pool = FakePool()
++    conn = PostgresConnectionAdapter(pool=pool)
++    conn.execute("SELECT ?", (1,))
++    assert pool.conn.cursors[0].calls[0][1] == "SELECT %s"
++
++
++# ---- guard: SQLite-only SQL that PostgreSQL rejects must not creep back into request-time code -------------
++import ast, re
++from pathlib import Path
++
++_ROOT = Path(__file__).resolve().parents[2]
++_RUNTIME = [p for p in _ROOT.glob("*.py")
++            if p.name not in ("db.py",) and not p.name.startswith(("modify", "px_", "test_"))]
++_FORBIDDEN = {
++    "last_insert_rowid": re.compile(r"last_insert_rowid\s*\(", re.I),
++    "COLLATE NOCASE": re.compile(r"COLLATE\s+NOCASE", re.I),
++    "ifnull/group_concat": re.compile(r"\b(ifnull|group_concat)\s*\(", re.I),
++    "INSERT OR REPLACE": re.compile(r"INSERT\s+OR\s+REPLACE", re.I),
++}
++
++
++def _executed_sql(path):
++    tree = ast.parse(path.read_text(encoding="utf-8"))
++    for n in ast.walk(tree):
++        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("execute", "executemany") and n.args:
++            a = n.args[0]
++            if isinstance(a, ast.Constant) and isinstance(a.value, str):
++                yield n.lineno, a.value
++            elif isinstance(a, ast.JoinedStr):
++                yield n.lineno, "".join(v.value if isinstance(v, ast.Constant) else "{}" for v in a.values)
++
++
++def test_no_postgres_incompatible_sql_in_request_time_modules():
++    hits = []
++    for path in _RUNTIME:
++        for lineno, sql in _executed_sql(path):
++            for label, rx in _FORBIDDEN.items():
++                if rx.search(sql):
++                    hits.append(f"{path.name}:{lineno} {label}")
++    assert not hits, hits
+-- 
+2.43.0
+

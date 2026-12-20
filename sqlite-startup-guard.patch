@@ -1,0 +1,386 @@
+diff --git a/db.py b/db.py
+index c84bcf9..fcbcd12 100644
+--- a/db.py
++++ b/db.py
+@@ -1,5 +1,6 @@
+ import sqlite3
+ import os
++from pathlib import Path
+ import re
+ import datetime as _dt
+ import secrets as _secrets
+@@ -63,10 +64,14 @@ _sqlite_ready_lock = __import__("threading").Lock()
+ _sqlite_ready = False
+ 
+ 
+-def _sqlite_connect(track=True):
++def _sqlite_connect(track=True, create=False):
+     # In fallback the connection records whether SQLite was written to, which decides if returning to PostgreSQL is safe.
+     factory = _fo.TrackedConnection if (track and _fo.in_fallback()) else sqlite3.Connection
+-    conn = sqlite3.connect(DB_PATH, timeout=30, factory=factory)
++    if persistent_storage.persistence_required() and not create:
++        # mode=rw never creates: a database that vanishes while running must not come back as an empty file.
++        conn = sqlite3.connect(Path(DB_PATH).absolute().as_uri() + "?mode=rw", uri=True, timeout=30, factory=factory)
++    else:
++        conn = sqlite3.connect(DB_PATH, timeout=30, factory=factory)
+     conn.row_factory = sqlite3.Row
+     configure_connection(conn, wal=_WAL)
+     return conn
+@@ -2044,8 +2049,11 @@ def _init_sqlite(reset=False):
+         os.remove(DB_PATH)
+ 
+     fresh = not os.path.exists(DB_PATH)
+-    conn = _sqlite_connect(track=False)     # setup work is not "data written during an outage"
++    conn = _sqlite_connect(track=False, create=fresh)     # setup work is not "data written during an outage"
+     try:
++        if not fresh and persistent_storage.persistence_required() and not table_exists(conn, "schools"):
++            raise persistent_storage.DatabaseUnusableError(
++                f"{DB_PATH} opens but has no 'schools' table. Refusing to build an empty application schema over it.")
+         _run_migrations_with_lock(conn)
+ 
+         # SKIP_DEMO_SEED=1 (recommended for any public deployment): don't create
+diff --git a/docs/PERSISTENT_DISK.md b/docs/PERSISTENT_DISK.md
+index c12db04..9d0fe6c 100644
+--- a/docs/PERSISTENT_DISK.md
++++ b/docs/PERSISTENT_DISK.md
+@@ -49,3 +49,12 @@ Logs show `PersistentStorageError: ...` with the fix:
+ * A service with a disk runs a single instance and has a short downtime during each deploy (Render limitation).
+ * Disks cannot be shrunk. Keep `sizeGB: 2` unless you intend to grow it.
+ * WAL files (`school.db-wal`, `-shm`) live beside the database on the disk. Back up with the app's backup tools, not by copying `school.db` alone.
++
++## Invalid, empty or missing database at startup
++
++On Render the app now refuses to start (`DatabaseUnusableError`) instead of creating or overwriting `school.db`.
++A genuinely new installation needs `ALLOW_DB_REINIT=1` for one boot. The flag never overrides an existing bad file.
++
++1. Do not delete `school.db`, `-wal`, `-shm` or `-journal`.
++2. Run `python tools/diagnose_sqlite.py --preserve` and keep its output.
++3. Recover on a copy. Replace production only after integrity and record counts are verified.
+diff --git a/persistent_storage.py b/persistent_storage.py
+index c74cf2d..301a5ce 100644
+--- a/persistent_storage.py
++++ b/persistent_storage.py
+@@ -168,18 +168,61 @@ def _now() -> str:
+     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+ 
+ 
++class DatabaseUnusableError(PersistentStorageError):
++    """The database file is invalid, or missing/empty where creating a new one is not allowed."""
++
++
++def database_file_problem(db_path: str) -> str | None:
++    """Why a non-empty file cannot be a usable SQLite database, or None. Reads bytes only and never opens the file with
++    SQLite, because merely opening and closing a damaged database can checkpoint and delete its -wal file."""
++    try:
++        size = os.path.getsize(db_path)
++        with open(db_path, "rb") as fh:
++            head = fh.read(100)
++    except OSError as exc:
++        return f"it cannot be read ({exc})"
++    if len(head) < 100:
++        return f"it is only {size} bytes, shorter than a SQLite header"
++    if head[:16] != b"SQLite format 3\x00":
++        return f"its header is not a SQLite header (first 16 bytes: {head[:16].hex()})"
++    page_size = int.from_bytes(head[16:18], "big")
++    page_size = 65536 if page_size == 1 else page_size
++    if page_size < 512 or page_size & (page_size - 1):
++        return f"its header has an impossible page size ({page_size})"
++    pages = int.from_bytes(head[28:32], "big")
++    pending = any(os.path.exists(db_path + e) and os.path.getsize(db_path + e) for e in ("-wal", "-journal"))
++    if not pending and head[24:28] == head[92:96] and pages * page_size > size:
++        return f"it is truncated ({size} bytes, header expects {pages * page_size})"
++    return None
++
++
++_HELP = ("Nothing was changed. Do not delete school.db or its -wal/-shm/-journal files. Run "
++         "tools/diagnose_sqlite.py and see docs/PERSISTENT_DISK.md.")
++
++
+ def assert_safe_to_initialise(data_dir: str, db_path: str, env: Mapping[str, str] | None = None) -> None:
+-    """Call before opening/creating the SQLite file. Refuses to create a NEW empty database when the marker proves one
+-    existed before (disk swapped, file deleted) unless ALLOW_DB_REINIT=1."""
++    """Call BEFORE sqlite3 touches the file. An invalid database is always refused. Where persistence is required, a
++    missing or empty database is refused too; ALLOW_DB_REINIT=1 permits creating one only if no file is there."""
+     env = os.environ if env is None else env
+-    if not persistence_required(env):
++    required = persistence_required(env)
++    if os.path.lexists(db_path):
++        if os.path.isfile(db_path) and os.path.getsize(db_path) == 0:
++            if required:
++                raise DatabaseUnusableError(f"{db_path} is empty (0 bytes). {_HELP}")
++            return
++        problem = database_file_problem(db_path) if os.path.isfile(db_path) else "it is not a readable file"
++        if problem:
++            raise DatabaseUnusableError(f"{db_path} is not a usable database: {problem}. {_HELP}")
+         return
+-    marker = read_marker(data_dir)
+-    if marker.get("db_initialised") and not os.path.exists(db_path) and not _truthy(env.get("ALLOW_DB_REINIT")):
+-        raise PersistentStorageError(
+-            f"{db_path} existed on an earlier run (initialised {marker.get('db_initialised_at')}) but is now missing. "
+-            f"Refusing to silently create an empty database. Restore it from /var/data/backups, or set "
+-            f"ALLOW_DB_REINIT=1 for one boot if you really want a fresh database."
++    if not required:
++        return
++    leftovers = [db_path + e for e in ("-wal", "-journal") if os.path.exists(db_path + e)]
++    if leftovers:
++        raise DatabaseUnusableError(f"{db_path} is missing but {', '.join(leftovers)} exists. {_HELP}")
++    if not _truthy(env.get("ALLOW_DB_REINIT")):
++        raise DatabaseUnusableError(
++            f"{db_path} is missing. Refusing to silently create an empty database. {_HELP} For a genuinely new installation "
++            f"only, set ALLOW_DB_REINIT=1 for one boot and then remove it."
+         )
+ 
+ 
+diff --git a/tests/test_database_guard.py b/tests/test_database_guard.py
+new file mode 100644
+index 0000000..eaadd11
+--- /dev/null
++++ b/tests/test_database_guard.py
+@@ -0,0 +1,91 @@
++"""Startup guard: valid, missing, invalid, and restore-from-backup. Runs the real db.init_db in a subprocess."""
++import hashlib, os, shutil, sqlite3, subprocess, sys, tempfile, unittest
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent.parent
++# The mount check is covered by test_persistent_storage; here DATA_DIR is a temp folder, so only that step is stubbed.
++BOOT = ("import os,persistent_storage as p\np.validate_data_dir=lambda *a,**k:os.environ['DATA_DIR']\n"
++        "import db\ndb.init_db()\n")
++
++
++class GuardTests(unittest.TestCase):
++    def setUp(self):
++        self.dir = tempfile.mkdtemp()
++        self.addCleanup(shutil.rmtree, self.dir, True)
++        self.db = os.path.join(self.dir, "school.db")
++
++    def boot(self, **extra):
++        env = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "ALLOW_DB_REINIT")}
++        env.update(DATA_DIR=self.dir, REQUIRE_PERSISTENT_DISK="1", SKIP_DEMO_SEED="1", **extra)
++        return subprocess.run([sys.executable, "-c", BOOT], cwd=ROOT, env=env, capture_output=True, text=True, timeout=250)
++
++    def snapshot(self):
++        return {n: hashlib.sha256(Path(self.dir, n).read_bytes()).hexdigest()
++                for n in os.listdir(self.dir) if n.startswith("school.db")}
++
++    def schools(self):
++        c = sqlite3.connect(self.db)
++        try:
++            self.assertEqual(c.execute("PRAGMA integrity_check").fetchone()[0], "ok")
++            return [r[0] for r in c.execute("SELECT name FROM schools")]
++        finally:
++            c.close()
++
++    def make_school(self):
++        r = self.boot(ALLOW_DB_REINIT="1")
++        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
++        c = sqlite3.connect(self.db)
++        c.execute("INSERT INTO schools (name) VALUES ('Keep Me')")
++        c.commit()
++        c.close()
++
++    def refused(self, **extra):
++        before = self.snapshot()
++        r = self.boot(**extra)
++        self.assertNotEqual(r.returncode, 0)
++        self.assertIn("DatabaseUnusableError", r.stderr)
++        self.assertEqual(self.snapshot(), before, "files were changed")
++
++    def test_valid_database_survives_redeploys(self):
++        self.make_school()
++        for _ in range(2):
++            r = self.boot()
++            self.assertEqual(r.returncode, 0, r.stderr[-1500:])
++        self.assertEqual(self.schools(), ["Keep Me"])
++
++    def test_missing_is_refused(self):
++        self.refused()
++        self.assertFalse(os.path.exists(self.db))
++
++    def test_invalid_files_are_refused_untouched(self):
++        self.make_school()
++        good = Path(self.db).read_bytes()
++        cases = {"empty": b"", "one byte": b"S", "text": b"not a database" * 100,
++                 "zeroed header": bytes(100) + good[100:], "truncated": good[:len(good) // 2]}
++        for name, data in cases.items():
++            with self.subTest(name):
++                Path(self.db).write_bytes(data)
++                Path(self.db + "-wal").unlink(missing_ok=True)
++                self.refused()
++                self.refused(ALLOW_DB_REINIT="1")
++
++    def test_wal_is_kept_when_header_is_bad(self):
++        Path(self.db).write_bytes(bytes(8192))
++        Path(self.db + "-wal").write_bytes(b"pretend wal" * 50)
++        self.refused()
++
++    def test_recovery_from_backup(self):
++        self.make_school()
++        backup = os.path.join(self.dir, "backup.sqlite")
++        shutil.copyfile(self.db, backup)
++        Path(self.db).write_bytes(b"garbage" * 100)
++        self.refused()
++        os.rename(self.db, self.db + ".bad")
++        shutil.copyfile(backup, self.db)
++        r = self.boot()
++        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
++        self.assertEqual(self.schools(), ["Keep Me"])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_persistent_storage.py b/tests/test_persistent_storage.py
+index 4ecc6bf..3ec67ff 100644
+--- a/tests/test_persistent_storage.py
++++ b/tests/test_persistent_storage.py
+@@ -101,8 +101,10 @@ class GuardUnitTests(unittest.TestCase):
+     def test_vanished_database_is_not_silently_recreated(self):
+         db = os.path.join(self.mount, "school.db")
+         env = self.env()
+-        ps.assert_safe_to_initialise(self.mount, db, env)                      # first boot: fine
+-        Path(db).write_bytes(b"x")
++        with self.assertRaises(ps.PersistentStorageError):
++            ps.assert_safe_to_initialise(self.mount, db, env)                  # first boot needs the explicit flag
++        ps.assert_safe_to_initialise(self.mount, db, dict(env, ALLOW_DB_REINIT="1"))
++        c = __import__("sqlite3").connect(db); c.execute("CREATE TABLE schools(id)"); c.commit(); c.close()
+         ps.record_initialised(self.mount, db, tables=5, env=env)
+         ps.assert_safe_to_initialise(self.mount, db, env)                      # db present: fine
+         os.remove(db)
+@@ -187,7 +189,7 @@ class RealDiskEndToEnd(unittest.TestCase):
+         return subprocess.run([sys.executable, "scripts/verify_persistent_disk.py", phase], cwd=ROOT, env=env, capture_output=True, text=True, timeout=600)
+ 
+     def test_00_data_dir_forgotten_but_disk_attached_still_uses_the_disk(self):
+-        proc = run_app({"RENDER": "true"})        # DATA_DIR deliberately not set
++        proc = run_app({"RENDER": "true", "ALLOW_DB_REINIT": "1"})        # DATA_DIR deliberately not set
+         self.assertEqual(proc.returncode, 0, proc.stderr[-1500:])
+         self.assertIn("DB /var/data/school.db", proc.stdout)
+         for name in ("school.db", ".storage_marker.json"):
+@@ -200,7 +202,7 @@ class RealDiskEndToEnd(unittest.TestCase):
+     def test_01_fresh_database_is_created_on_the_disk_with_full_schema(self):
+         self.assertFalse(os.path.exists("/var/data/school.db"))
+         p = self.tool("preflight"); self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+-        p = self.tool("init"); self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
++        self.ENV = dict(self.ENV, ALLOW_DB_REINIT="1"); p = self.tool("init"); self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+         self.assertTrue(os.path.getsize("/var/data/school.db") > 100_000)
+ 
+     def test_02_write_restart_verify(self):
+diff --git a/tools/diagnose_sqlite.py b/tools/diagnose_sqlite.py
+new file mode 100644
+index 0000000..40a415e
+--- /dev/null
++++ b/tools/diagnose_sqlite.py
+@@ -0,0 +1,115 @@
++#!/usr/bin/env python3
++"""Diagnose school.db without ever opening the original with SQLite. Standalone (standard library only).
++
++    python tools/diagnose_sqlite.py              # writes nothing on the data disk
++    python tools/diagnose_sqlite.py --preserve   # first copies school.db + sidecars to <DATA_DIR>/forensics/<time>/
++"""
++import glob, hashlib, os, shutil, sqlite3, sys, tempfile, time
++
++DATA = os.environ.get("DATA_DIR") or "/var/data"
++MOUNT = os.environ.get("PERSISTENT_MOUNT_PATH") or "/var/data"
++DB = os.path.join(DATA, "school.db")
++SIDE = ("", "-wal", "-shm", "-journal")
++KEY = ("schools", "users", "platform_admins", "students", "enrollments", "scores", "attendance_records", "terms", "classes")
++
++
++def sha(path):
++    h = hashlib.sha256()
++    with open(path, "rb") as fh:
++        for block in iter(lambda: fh.read(1 << 20), b""):
++            h.update(block)
++    return h.hexdigest()
++
++
++def show(path):
++    st = os.stat(path)
++    print(f"  {path}  {st.st_size} bytes  modified {time.strftime('%F %T', time.gmtime(st.st_mtime))}Z")
++
++
++def check(path, sidecars=True):
++    """Integrity and row counts of a THROWAWAY copy of path."""
++    with tempfile.TemporaryDirectory() as tmp:
++        copy = os.path.join(tmp, "copy.db")
++        for ext in SIDE if sidecars else ("",):
++            if os.path.exists(path + ext):
++                shutil.copyfile(path + ext, copy + ext)
++        try:
++            con = sqlite3.connect(copy)
++            try:
++                result = [r[0] for r in con.execute("PRAGMA integrity_check(20)")]
++                names = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")]
++                counts = {}
++                for t in names:
++                    try:
++                        counts[t] = con.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0]
++                    except sqlite3.Error as exc:
++                        counts[t] = f"UNREADABLE ({exc})"
++            finally:
++                con.close()
++        except sqlite3.Error as exc:
++            print(f"    FAILED: {type(exc).__name__}: {exc}")
++            return
++    print(f"    integrity: {'; '.join(result)[:600]}")
++    print(f"    tables: {len(names)}   " + "  ".join(f"{k}={counts.get(k, 'absent')}" for k in KEY))
++    if "--all-counts" in sys.argv:
++        print("    " + "  ".join(f"{k}={v}" for k, v in sorted(counts.items())))
++
++
++def main():
++    print("== Configuration")
++    for k in ("RENDER", "DATA_DIR", "PERSISTENT_MOUNT_PATH", "SQLITE_WAL", "ALLOW_DB_REINIT"):
++        print(f"  {k}={os.environ.get(k)!r}")
++    print(f"  DATABASE_URL set: {bool(os.environ.get('DATABASE_URL'))}")
++    print(f"  resolved database path: {DB}")
++    print(f"  {MOUNT} is a mount point: {os.path.ismount(MOUNT)}   writable (permission check): {os.access(DATA, os.W_OK)}")
++    if not os.path.isdir(DATA):
++        sys.exit(f"{DATA} does not exist: the disk is not attached or DATA_DIR is wrong.")
++    usage = shutil.disk_usage(DATA)
++    print(f"  disk free: {usage.free} of {usage.total} bytes")
++
++    print("== Database and sidecar files")
++    present = [DB + e for e in SIDE if os.path.exists(DB + e)]
++    for p in present:
++        show(p)
++    if DB not in present:
++        print("  school.db is MISSING")
++    marker = os.path.join(DATA, ".storage_marker.json")
++    if os.path.exists(marker):
++        print("  marker:", open(marker, errors="replace").read())
++
++    if "--preserve" in sys.argv and present:
++        dest = os.path.join(DATA, "forensics", time.strftime("%Y%m%d-%H%M%S", time.gmtime()))
++        if usage.free < 2 * sum(os.path.getsize(p) for p in present):
++            sys.exit("Not enough free space to preserve copies. Download the files instead; delete nothing.")
++        os.makedirs(dest)
++        for p in present:
++            q = os.path.join(dest, os.path.basename(p))
++            shutil.copy2(p, q)
++            if sha(p) != sha(q):
++                sys.exit(f"Copy of {p} does not match (is something still writing to it?). Stop here.")
++            os.chmod(q, 0o400)
++            print(f"  preserved {q}  sha256={sha(q)}")
++
++    if os.path.exists(DB):
++        with open(DB, "rb") as fh:
++            head = fh.read(4096)
++        print("== Header")
++        print(f"  first 32 bytes: {head[:32].hex(' ')}")
++        print(f"  as text: {head[:32]!r}")
++        print(f"  SQLite magic present: {head[:16] == b'SQLite format 3' + bytes(1)}   first 4 KiB all zero: {bool(head) and not any(head)}")
++        print("== Integrity of a copy, with sidecars")
++        check(DB)
++        print("== Integrity of a copy, main file only")
++        check(DB, sidecars=False)
++
++    print("== Backups on this disk (newest first)")
++    found = [p for pat in ("*.db", "*.sqlite") for p in glob.glob(os.path.join(DATA, "backups", "**", pat), recursive=True)]
++    for p in sorted(found, key=os.path.getmtime, reverse=True)[:15]:
++        show(p)
++        check(p)
++    if not found:
++        print("  none found (check R2 and Render disk snapshots)")
++
++
++if __name__ == "__main__":
++    main()

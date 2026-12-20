@@ -1,0 +1,73 @@
+# Render Blueprint for a PRE-PRODUCTION deployment of School Result System.
+# Neon must not be enabled until the PostgreSQL compatibility acceptance gates
+# documented in docs/postgres/MIGRATION_POSTGRES.md have passed.
+services:
+  - type: web
+    name: school-result-system-staging
+    runtime: python
+    plan: starter
+    buildCommand: python scripts/check_deploy_imports.py && pip install -r requirements.txt && (playwright install --with-deps chromium || playwright install chromium || true)
+    startCommand: gunicorn app:app --workers 1 --threads 8 --timeout 120 --max-requests 2000 --max-requests-jitter 200 --bind 0.0.0.0:$PORT
+    healthCheckPath: /healthz
+    autoDeploy: false
+    disk:
+      name: school-result-system-staging-data
+      mountPath: /var/data
+      sizeGB: 2   # must match the live disk; Render disks can only grow, never shrink
+    envVars:
+      - key: FLASK_ENV
+        value: production
+      - key: SESSION_COOKIE_SECURE
+        value: "1"
+      - key: DATA_DIR
+        value: /var/data
+      # Persistent-disk guard (persistent_storage.py): the app refuses to start unless /var/data is a real mounted
+      # disk, so school.db and uploads can never silently land on temporary storage.
+      - key: REQUIRE_PERSISTENT_DISK
+        value: "1"
+      - key: PERSISTENT_MOUNT_PATH
+        value: /var/data
+      - key: SKIP_DEMO_SEED
+        value: "1"
+      - key: SQLITE_WAL
+        value: "1"
+      - key: PRESENCE_DB_PATH          # disposable online-user data, separate from school.db
+        value: /var/data/presence.db
+      - key: SECRET_KEY
+        generateValue: true
+      # V149 file storage. "local" keeps uploads on the persistent disk (staging default).
+      # Switch to "r2" only after `python scripts/storage_tool.py check` passes against your bucket.
+      - key: STORAGE_BACKEND
+        value: local
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_BUCKET
+        sync: false
+      - key: R2_KEY_PREFIX
+        value: staging
+      - key: STORAGE_LOCAL_FALLBACK
+        value: "0"
+      # Automated SQLite backups (backup_service.py). Credentials are entered in the Render dashboard, never in this file.
+      # Use a SEPARATE R2 bucket (or at least a separate token) from the file-uploads bucket above.
+      - key: BACKUP_SCHEDULER
+        value: "1"
+      - key: BACKUP_DAILY_AT
+        value: "02:00"          # UTC (03:00 in Nigeria)
+      - key: BACKUP_DAILY_KEEP
+        value: "30"
+      - key: BACKUP_MONTHLY_KEEP
+        value: "12"
+      - key: BACKUP_R2_ACCOUNT_ID
+        sync: false
+      - key: BACKUP_R2_ACCESS_KEY_ID
+        sync: false
+      - key: BACKUP_R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: BACKUP_R2_BUCKET
+        sync: false
+      - key: BACKUP_R2_PREFIX
+        value: db-backups/

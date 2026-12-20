@@ -1,0 +1,2857 @@
+From 397ea18b1ce1e0014fc404a9c4529151e9fdd031 Mon Sep 17 00:00:00 2001
+From: My School Hub <dev@myschoolhub.invalid>
+Date: Wed, 2 Dec 2026 01:53:17 +0000
+Subject: [PATCH 4/5] PostgreSQL: add guarded provisioning tool
+ (tools/provision_postgres.py)
+
+Provisions or safely upgrades the schema from the verified definitions only (baseline, additions,
+migrations 100-187 via the real runner, the 8 SQL files), tracked in app_schema_migrations.
+
+- one all-or-nothing transaction under the runner's advisory lock; validation (tracking == registry,
+  required tables/columns, catalog parity ERROR 0) runs before the single COMMIT
+- plan (read-only) by default; --apply needs --environment and --confirm-disposable, or for production
+  --confirm-production-database <name the server reports>
+- direct host only (pooler refused); URL from the environment, no --dsn option
+- refuses unexpected existing objects, modified/unknown/out-of-order migrations, schema drift
+- repeat runs are no-ops; concurrent runs serialise on the lock
+- TXT + JSON reports with credentials scrubbed; never run or imported by the web app / Gunicorn
+- db.py: the "not been provisioned" message now names the tool
+- docs/postgres/PROVISIONING.md, example reports, 46 offline tests (fake transactional server)
+---
+ POSTGRES_ENV.example                          |   3 +
+ db.py                                         |   3 +-
+ docs/postgres/NEON_TESTING.md                 |   3 +
+ docs/postgres/PROVISIONING.md                 | 136 ++++
+ .../examples/example_apply_success.json       | 324 ++++++++
+ .../examples/example_apply_success.txt        |  34 +
+ .../examples/example_plan_empty_database.json | 243 ++++++
+ .../examples/example_plan_empty_database.txt  |  21 +
+ .../example_refused_unexpected_tables.json    | 163 ++++
+ .../example_refused_unexpected_tables.txt     |  23 +
+ .../example_rerun_already_provisioned.json    | 324 ++++++++
+ .../example_rerun_already_provisioned.txt     |  30 +
+ tests/postgres/test_provision_postgres.py     | 764 ++++++++++++++++++
+ tools/provision_postgres.py                   | 639 +++++++++++++++
+ 14 files changed, 2709 insertions(+), 1 deletion(-)
+ create mode 100644 docs/postgres/PROVISIONING.md
+ create mode 100644 docs/postgres/examples/example_apply_success.json
+ create mode 100644 docs/postgres/examples/example_apply_success.txt
+ create mode 100644 docs/postgres/examples/example_plan_empty_database.json
+ create mode 100644 docs/postgres/examples/example_plan_empty_database.txt
+ create mode 100644 docs/postgres/examples/example_refused_unexpected_tables.json
+ create mode 100644 docs/postgres/examples/example_refused_unexpected_tables.txt
+ create mode 100644 docs/postgres/examples/example_rerun_already_provisioned.json
+ create mode 100644 docs/postgres/examples/example_rerun_already_provisioned.txt
+ create mode 100644 tests/postgres/test_provision_postgres.py
+ create mode 100644 tools/provision_postgres.py
+
+diff --git a/POSTGRES_ENV.example b/POSTGRES_ENV.example
+index a4007d8..15277cf 100644
+--- a/POSTGRES_ENV.example
++++ b/POSTGRES_ENV.example
+@@ -12,3 +12,6 @@ PG_CONNECT_TIMEOUT=10
+ # Migrations / live-run tool: DIRECT host (no "-pooler"), sslmode=require.
+ # Running web app (later): POOLED host (contains "-pooler"), sslmode=require.
+ # DATABASE_URL=postgresql://USER:PASSWORD@ep-xxxx.region.aws.neon.tech/neondb?sslmode=require
++
++# --- Provisioning (tools/provision_postgres.py): DIRECT host only, read from the environment, never a CLI option ---
++# PROVISION_DATABASE_URL=postgresql://USER:PASSWORD@ep-xxxx.region.aws.neon.tech/neondb?sslmode=require
+diff --git a/db.py b/db.py
+index 1c15822..57bdc31 100644
+--- a/db.py
++++ b/db.py
+@@ -2011,7 +2011,8 @@ def _check_postgres_ready():
+         if row is None or row[0] is None:
+             raise RuntimeError(
+                 "DATABASE_URL is set, but the PostgreSQL schema has not been provisioned "
+-                "(table app_schema_migrations not found). Provision it first; see docs/postgres/."
++                "(table app_schema_migrations not found). Provision it first with "
++                "tools/provision_postgres.py (plan first, then --apply); see docs/postgres/PROVISIONING.md."
+             )
+     finally:
+         conn.close()
+diff --git a/docs/postgres/NEON_TESTING.md b/docs/postgres/NEON_TESTING.md
+index b54eb91..4c41502 100644
+--- a/docs/postgres/NEON_TESTING.md
++++ b/docs/postgres/NEON_TESTING.md
+@@ -58,3 +58,6 @@ transaction (commit on success, rollback on failure). Parameterised statements s
+ 
+ Tests: `tests/postgres/test_v150_script_execution.py` (fake connection only - proves the runner's behaviour, NOT Neon's).
+ The next real evidence is a fresh live run: `python tools/run_postgres_migrations_live.py --confirm-scratch --mode each --drop-schema`.
++
++## Provisioning a real (non-scratch) schema
++For the schema the application actually uses, see `PROVISIONING.md` and `tools/provision_postgres.py` (plan first, one all-or-nothing transaction, explicit confirmation, TXT/JSON reports).
+diff --git a/docs/postgres/PROVISIONING.md b/docs/postgres/PROVISIONING.md
+new file mode 100644
+index 0000000..21556f0
+--- /dev/null
++++ b/docs/postgres/PROVISIONING.md
+@@ -0,0 +1,136 @@
++# Provisioning the PostgreSQL schema (`tools/provision_postgres.py`)
++
++The application refuses to start on PostgreSQL until the schema exists:
++
++    DATABASE_URL is set, but the PostgreSQL schema has not been provisioned (table app_schema_migrations not found).
++
++`tools/provision_postgres.py` is the one supported way to provision it. It adds no schema of its own: it runs the
++reviewed definitions the live Neon run already verified, in the same order.
++
++| Step | Source | 
++|---|---|
++| baseline | `database/postgres/postgres_schema_base.sql`, then `postgres_schema_base_additions.sql` |
++| migrations | every entry of `pg_migrations/postgres_migration_registry.py` (versions 100-187, 88 migrations) through the real runner `pg_migrations/postgres_migrations.py`, recorded in `app_schema_migrations (version, name, checksum, applied_at)` |
++| SQL files | `postgres_timestamp_defaults`, `uniqueness`, `tenant_triggers`, `immutability_triggers`, `sync_timestamp_triggers`, `tombstone_triggers`, `audit_history`, `business_rule_triggers` (all idempotent) |
++| validation | tracking rows equal the registry (version, name, checksum); every required table/column exists (`postgres_required_schema.json`); catalog parity with the effective schema snapshot has 0 ERROR findings |
++
++## How it stays safe
++
++* **One transaction.** Baseline, migrations, SQL files and validation run in a single transaction under the advisory
++  lock `731113001` (the migration runner's own key). Nothing is committed until validation passes. Any failure - a SQL
++  error, a failed check, a dropped connection - rolls everything back, so the database is left exactly as found and
++  the same command can simply be run again. (Every migration was checked statically: none commits, rolls back or uses
++  `CONCURRENTLY`/`VACUUM`.)
++* **Concurrent runs serialise.** The lock is taken before the database is inspected, so a second run waits
++  (`--lock-timeout`, default 120 s), then sees the first run's result and does nothing. If the lock cannot be obtained it
++  exits 4 and changes nothing.
++* **Repeated runs are no-ops.** A fully provisioned database reports `ALREADY_PROVISIONED`; no migration is re-applied.
++* **Plan first.** Without `--apply` the tool opens a read-only connection, takes no lock, writes nothing and prints what
++  it would do.
++* **Explicit confirmation.** `--apply` requires `--environment disposable|production` (no default) plus
++  `--confirm-disposable`, or for production `--confirm-production-database NAME`, where `NAME` must equal the database
++  name the server itself reports. A wrong or missing name is refused before any lock or write.
++* **Direct connection only.** A `-pooler` (PgBouncer) host is refused: session settings and transaction-scoped locks are
++  not reliable through a transaction pooler. The URL comes from the environment (`PROVISION_DATABASE_URL`, then
++  `DATABASE_URL_DIRECT`, `DATABASE_URL`, `POSTGRES_DSN`); there is deliberately no `--dsn` option, so the password never
++  appears in the process list or shell history.
++* **Never touches what it did not create.** It refuses (exit 3, nothing changed) when:
++
++| State found | Meaning |
++|---|---|
++| `unexpected_objects` | tables/views/functions exist but there is no `app_schema_migrations` |
++| `inconsistent_tracking` | migrations are recorded but no other table exists |
++| `bad_tracking_table` | `app_schema_migrations` lacks `version/name/checksum/applied_at` |
++| `modified_migration` | an applied migration's recorded checksum or name no longer matches the code |
++| `unknown_migration` | the database records a version this release does not contain |
++| `out_of_order` | a pending migration is older than the newest applied one |
++| `schema_drift` | everything is recorded as applied but required tables/columns are missing |
++
++  It never drops, truncates, resets or alters existing objects or rows, and it never "adopts" an unknown database.
++  A lone, empty `app_schema_migrations` (for example left by an earlier rolled-back start) counts as empty.
++* **Credentials never reach a report or log.** Reports contain host, port, database name and schema - no user,
++  password or query parameters - and every string is scrubbed for the URL, user and password before it is printed or
++  written.
++* **The web application never provisions.** No application module imports this tool or the migration runner, and
++  Gunicorn/platform start commands do not call it (a test enforces both). `db.init_db()` only checks that
++  `app_schema_migrations` exists and raises the message above if it does not.
++
++## Exit codes
++
++`0` success, already provisioned, or plan  |  `1` apply failed (rolled back)  |  `2` usage error  |
++`3` refused by a safety rule  |  `4` another provisioning run holds the lock  |  `5` cannot connect / driver missing
++
++## Reports
++
++Each run writes `provision_<environment>_<mode>_<UTC time>.txt` and `.json` to `--out-dir` (default
++`provisioning_reports/`). They contain the pre-flight classification, the decision, per-stage timings, the migrations
++applied now, the validation checks (including the parity WARN/INFO counts) and the result. Examples are in
++`docs/postgres/examples/` (`example_plan_empty_database`, `example_apply_success`, `example_rerun_already_provisioned`,
++`example_refused_unexpected_tables`). **They were produced by the offline test harness** (a simulated server and stand-in
++SQL files, the real registry's 88 versions), so file names, timings and the server version differ from a real run.
++
++## Before you start
++
++```bash
++pip install -r requirements-postgres.txt
++python tools/provision_postgres.py --dry-run        # registry, checksums and SQL files; no database needed
++```
++
++## 1. Rehearse on a disposable Neon branch (do this first)
++
++1. In the Neon console create a branch of the production project (production is still empty, so the branch is a faithful
++   rehearsal) and copy the **direct** connection string (host has no `-pooler`).
++2. Run, in order:
++
++```bash
++export PROVISION_DATABASE_URL='postgresql://USER:PASSWORD@ep-TESTBRANCH.REGION.aws.neon.tech/neondb?sslmode=require'
++
++python tools/provision_postgres.py --environment disposable                                  # plan: expect state=empty, action=bootstrap
++python tools/provision_postgres.py --environment disposable --apply --confirm-disposable     # expect SUCCESS, exit 0
++python tools/provision_postgres.py --environment disposable --apply --confirm-disposable     # expect ALREADY_PROVISIONED, exit 0
++```
++
++3. Check the report: all stages PASS, `88 migrations recorded`, validation `3/3 checks passed`, parity ERROR 0 (the five
++   known WARN findings are explained in `PARITY_AND_INTEGRATION_REPORT.md`).
++4. Start the application against the branch (pooled URL as `DATABASE_URL`) and confirm the "not been provisioned"
++   message is gone, then run the smoke workflows from `PARITY_AND_INTEGRATION_REPORT.md` section 4.
++
++The earlier live run applied each migration in its own transaction. Provisioning uses one all-or-nothing transaction
++instead, so **this rehearsal is the first real test of that mode** - run it exactly as above before production. If it
++fails, send the `.txt`/`.json` report; nothing will have been changed on the branch.
++
++## 2. Provision production (only after the rehearsal succeeded)
++
++```bash
++export PROVISION_DATABASE_URL='postgresql://USER:PASSWORD@ep-PRODUCTION.REGION.aws.neon.tech/neondb?sslmode=require'   # DIRECT host
++
++# a) plan - read-only; confirm "database 'neondb'", state=empty, action=bootstrap, 88 pending
++python tools/provision_postgres.py --environment production
++
++# b) apply - NAME must equal the database name shown in the plan (neondb below)
++python tools/provision_postgres.py --environment production --apply --confirm-production-database neondb
++
++unset PROVISION_DATABASE_URL
++```
++
++Then point the running app at the **pooled** URL (`DATABASE_URL`, host contains `-pooler`), restart it, and check it
++boots. Size `PG_POOL_MAX_SIZE` x Gunicorn workers below the Neon connection limit.
++
++## Later upgrades
++
++After a release adds migrations, run the same plan/apply commands. The tool applies only the pending versions, then
++re-applies the idempotent SQL files so new tables get their defaults and triggers; the baseline is never re-run on a
++tracked database. Never edit an applied migration - add a new one (the tool refuses a modified one).
++
++## If something is refused or fails
++
++* **`unexpected_objects`** - the target already holds tables. Do not force it: use an empty database or a fresh Neon
++  branch, or have someone review the objects. The tool will not drop or adopt them.
++* **`LOCK_TIMEOUT`** - another provisioning/migration session is running; wait for it, then re-run.
++* **Failed** - the whole transaction was rolled back; fix the cause shown in the report and re-run.
++* **Pooler refusal** - use the direct host (no `-pooler`).
++
++## Not covered
++
++The tool validates structure, not row data or application workflows; it does not copy data from SQLite
++(`tools/migrate_sqlite_to_postgres.py` is separate) and does not manage backups.
+diff --git a/docs/postgres/examples/example_apply_success.json b/docs/postgres/examples/example_apply_success.json
+new file mode 100644
+index 0000000..98dae6c
+--- /dev/null
++++ b/docs/postgres/examples/example_apply_success.json
+@@ -0,0 +1,324 @@
++{
++  "committed": true,
++  "credentials_in_report": false,
++  "decision": {
++    "action": "bootstrap",
++    "refused": false,
++    "summary": "initialise an empty database: baseline, 88 migrations, SQL files"
++  },
++  "environment": "disposable",
++  "finished_at": "2026-12-01T01:02:04.690068+00:00",
++  "migrations": {
++    "already_applied": [],
++    "applied_now": [
++      100,
++      101,
++      102,
++      103,
++      104,
++      105,
++      106,
++      107,
++      108,
++      109,
++      110,
++      111,
++      112,
++      113,
++      114,
++      115,
++      116,
++      117,
++      118,
++      119,
++      120,
++      121,
++      122,
++      123,
++      124,
++      125,
++      126,
++      127,
++      128,
++      129,
++      130,
++      131,
++      132,
++      133,
++      134,
++      135,
++      136,
++      137,
++      138,
++      139,
++      140,
++      141,
++      142,
++      143,
++      144,
++      145,
++      146,
++      147,
++      148,
++      149,
++      150,
++      151,
++      152,
++      153,
++      154,
++      155,
++      156,
++      157,
++      158,
++      159,
++      160,
++      161,
++      162,
++      163,
++      164,
++      165,
++      166,
++      167,
++      168,
++      169,
++      170,
++      171,
++      172,
++      173,
++      174,
++      175,
++      176,
++      177,
++      178,
++      179,
++      180,
++      181,
++      182,
++      183,
++      184,
++      185,
++      186,
++      187
++    ]
++  },
++  "mode": "apply",
++  "post_commit": {
++    "check": "migration tracking matches the registry",
++    "mismatched": [],
++    "missing": [],
++    "ok": true,
++    "recorded": 88,
++    "registry": 88,
++    "unexpected": []
++  },
++  "preflight": {
++    "applied_versions": [],
++    "database": "neondb",
++    "function_count": 0,
++    "pending_versions": [
++      100,
++      101,
++      102,
++      103,
++      104,
++      105,
++      106,
++      107,
++      108,
++      109,
++      110,
++      111,
++      112,
++      113,
++      114,
++      115,
++      116,
++      117,
++      118,
++      119,
++      120,
++      121,
++      122,
++      123,
++      124,
++      125,
++      126,
++      127,
++      128,
++      129,
++      130,
++      131,
++      132,
++      133,
++      134,
++      135,
++      136,
++      137,
++      138,
++      139,
++      140,
++      141,
++      142,
++      143,
++      144,
++      145,
++      146,
++      147,
++      148,
++      149,
++      150,
++      151,
++      152,
++      153,
++      154,
++      155,
++      156,
++      157,
++      158,
++      159,
++      160,
++      161,
++      162,
++      163,
++      164,
++      165,
++      166,
++      167,
++      168,
++      169,
++      170,
++      171,
++      172,
++      173,
++      174,
++      175,
++      176,
++      177,
++      178,
++      179,
++      180,
++      181,
++      182,
++      183,
++      184,
++      185,
++      186,
++      187
++    ],
++    "problems": [],
++    "relation_count": 0,
++    "schema": "public",
++    "schema_exists": true,
++    "server_version": "18.7 (fake)",
++    "state": "empty",
++    "tracking_table_present": false
++  },
++  "registry": {
++    "count": 88,
++    "first": 100,
++    "last": 187
++  },
++  "result": {
++    "committed": true,
++    "exit_code": 0,
++    "status": "SUCCESS"
++  },
++  "stages": [
++    {
++      "headline": "database 'neondb'",
++      "ok": true,
++      "seconds": 0.0,
++      "stage": "connect"
++    },
++    {
++      "headline": "advisory lock 731113001 held until commit/rollback",
++      "ok": true,
++      "seconds": 0.0,
++      "stage": "lock"
++    },
++    {
++      "headline": "state=empty action=bootstrap",
++      "ok": true,
++      "seconds": 0.0,
++      "stage": "preflight"
++    },
++    {
++      "headline": "base.sql",
++      "ok": true,
++      "seconds": 0.0,
++      "stage": "baseline"
++    },
++    {
++      "applied_count": 88,
++      "headline": "applied 88 of 88",
++      "ok": true,
++      "seconds": 0.002,
++      "stage": "migrate"
++    },
++    {
++      "headline": "1 files",
++      "ok": true,
++      "seconds": 0.0,
++      "stage": "sql_files"
++    },
++    {
++      "headline": "3/3 checks passed",
++      "ok": true,
++      "seconds": 0.004,
++      "stage": "validate"
++    },
++    {
++      "headline": "committed",
++      "ok": true,
++      "seconds": 0.0,
++      "stage": "commit"
++    },
++    {
++      "headline": "88 migrations recorded",
++      "ok": true,
++      "seconds": 0.001,
++      "stage": "post_commit_verify"
++    }
++  ],
++  "started_at": "2026-12-01T01:02:04+00:00",
++  "target": {
++    "database": "neondb",
++    "host": "ep-example-123.eu-west-2.aws.neon.tech",
++    "pooled_host": false,
++    "port": 5432,
++    "schema": "public"
++  },
++  "tool": "provision_postgres",
++  "tool_version": 1,
++  "validation": {
++    "checks": [
++      {
++        "check": "migration tracking matches the registry",
++        "mismatched": [],
++        "missing": [],
++        "ok": true,
++        "recorded": 88,
++        "registry": 88,
++        "unexpected": []
++      },
++      {
++        "check": "required tables and columns exist",
++        "missing_columns": {},
++        "missing_tables": [],
++        "ok": true,
++        "present_tables": 89,
++        "required_tables": 89
++      },
++      {
++        "check": "catalog parity with the effective schema snapshot",
++        "ok": true,
++        "summary": {
++          "ERROR": 0,
++          "INFO": 11,
++          "WARN": 5
++        }
++      }
++    ],
++    "ok": true
++  }
++}
+\ No newline at end of file
+diff --git a/docs/postgres/examples/example_apply_success.txt b/docs/postgres/examples/example_apply_success.txt
+new file mode 100644
+index 0000000..e3e4998
+--- /dev/null
++++ b/docs/postgres/examples/example_apply_success.txt
+@@ -0,0 +1,34 @@
++My School Hub - PostgreSQL provisioning report
++================================================
++result        : SUCCESS (exit 0; committed=True)
++mode          : apply   environment: disposable
++target        : ep-example-123.eu-west-2.aws.neon.tech:5432  database=neondb  schema=public  pooled_host=False
++started       : 2026-12-01T01:02:04+00:00
++finished      : 2026-12-01T01:02:04.690068+00:00
++registry      : 88 migrations (100-187)
++
++Pre-flight
++  state=empty  server=18.7 (fake)
++  applied=0  pending=88  relations=0  functions=0
++
++Decision: bootstrap - initialise an empty database: baseline, 88 migrations, SQL files
++
++Stages
++  [PASS] connect                  0.00s  database 'neondb'
++  [PASS] lock                     0.00s  advisory lock 731113001 held until commit/rollback
++  [PASS] preflight                0.00s  state=empty action=bootstrap
++  [PASS] baseline                 0.00s  base.sql
++  [PASS] migrate                  0.00s  applied 88 of 88
++  [PASS] sql_files                0.00s  1 files
++  [PASS] validate                 0.00s  3/3 checks passed
++  [PASS] commit                   0.00s  committed
++  [PASS] post_commit_verify       0.00s  88 migrations recorded
++
++Migrations applied now: 88  already applied: 0
++
++Validation: PASS
++  [PASS] migration tracking matches the registry
++  [PASS] required tables and columns exist
++  [PASS] catalog parity with the effective schema snapshot  {'ERROR': 0, 'WARN': 5, 'INFO': 11}
++
++No credentials are included in this report.
+diff --git a/docs/postgres/examples/example_plan_empty_database.json b/docs/postgres/examples/example_plan_empty_database.json
+new file mode 100644
+index 0000000..c2e0af7
+--- /dev/null
++++ b/docs/postgres/examples/example_plan_empty_database.json
+@@ -0,0 +1,243 @@
++{
++  "credentials_in_report": false,
++  "decision": {
++    "action": "bootstrap",
++    "refused": false,
++    "summary": "initialise an empty database: baseline, 88 migrations, SQL files"
++  },
++  "environment": "disposable",
++  "finished_at": "2026-12-01T01:02:04.681868+00:00",
++  "mode": "plan",
++  "plan": {
++    "note": "read-only: nothing was changed",
++    "sql_files": [
++      "triggers.sql"
++    ],
++    "would_apply": [
++      100,
++      101,
++      102,
++      103,
++      104,
++      105,
++      106,
++      107,
++      108,
++      109,
++      110,
++      111,
++      112,
++      113,
++      114,
++      115,
++      116,
++      117,
++      118,
++      119,
++      120,
++      121,
++      122,
++      123,
++      124,
++      125,
++      126,
++      127,
++      128,
++      129,
++      130,
++      131,
++      132,
++      133,
++      134,
++      135,
++      136,
++      137,
++      138,
++      139,
++      140,
++      141,
++      142,
++      143,
++      144,
++      145,
++      146,
++      147,
++      148,
++      149,
++      150,
++      151,
++      152,
++      153,
++      154,
++      155,
++      156,
++      157,
++      158,
++      159,
++      160,
++      161,
++      162,
++      163,
++      164,
++      165,
++      166,
++      167,
++      168,
++      169,
++      170,
++      171,
++      172,
++      173,
++      174,
++      175,
++      176,
++      177,
++      178,
++      179,
++      180,
++      181,
++      182,
++      183,
++      184,
++      185,
++      186,
++      187
++    ]
++  },
++  "preflight": {
++    "applied_versions": [],
++    "database": "neondb",
++    "function_count": 0,
++    "pending_versions": [
++      100,
++      101,
++      102,
++      103,
++      104,
++      105,
++      106,
++      107,
++      108,
++      109,
++      110,
++      111,
++      112,
++      113,
++      114,
++      115,
++      116,
++      117,
++      118,
++      119,
++      120,
++      121,
++      122,
++      123,
++      124,
++      125,
++      126,
++      127,
++      128,
++      129,
++      130,
++      131,
++      132,
++      133,
++      134,
++      135,
++      136,
++      137,
++      138,
++      139,
++      140,
++      141,
++      142,
++      143,
++      144,
++      145,
++      146,
++      147,
++      148,
++      149,
++      150,
++      151,
++      152,
++      153,
++      154,
++      155,
++      156,
++      157,
++      158,
++      159,
++      160,
++      161,
++      162,
++      163,
++      164,
++      165,
++      166,
++      167,
++      168,
++      169,
++      170,
++      171,
++      172,
++      173,
++      174,
++      175,
++      176,
++      177,
++      178,
++      179,
++      180,
++      181,
++      182,
++      183,
++      184,
++      185,
++      186,
++      187
++    ],
++    "problems": [],
++    "relation_count": 0,
++    "schema": "public",
++    "schema_exists": true,
++    "server_version": "18.7 (fake)",
++    "state": "empty",
++    "tracking_table_present": false
++  },
++  "registry": {
++    "count": 88,
++    "first": 100,
++    "last": 187
++  },
++  "result": {
++    "committed": false,
++    "exit_code": 0,
++    "status": "PLAN"
++  },
++  "stages": [
++    {
++      "headline": "database 'neondb'",
++      "ok": true,
++      "seconds": 0.003,
++      "stage": "connect"
++    },
++    {
++      "headline": "state=empty action=bootstrap",
++      "ok": true,
++      "seconds": 0.0,
++      "stage": "preflight"
++    }
++  ],
++  "started_at": "2026-12-01T01:02:04+00:00",
++  "target": {
++    "database": "neondb",
++    "host": "ep-example-123.eu-west-2.aws.neon.tech",
++    "pooled_host": false,
++    "port": 5432,
++    "schema": "public"
++  },
++  "tool": "provision_postgres",
++  "tool_version": 1
++}
+\ No newline at end of file
+diff --git a/docs/postgres/examples/example_plan_empty_database.txt b/docs/postgres/examples/example_plan_empty_database.txt
+new file mode 100644
+index 0000000..0e74b5d
+--- /dev/null
++++ b/docs/postgres/examples/example_plan_empty_database.txt
+@@ -0,0 +1,21 @@
++My School Hub - PostgreSQL provisioning report
++================================================
++result        : PLAN (exit 0; committed=False)
++mode          : plan   environment: disposable
++target        : ep-example-123.eu-west-2.aws.neon.tech:5432  database=neondb  schema=public  pooled_host=False
++started       : 2026-12-01T01:02:04+00:00
++finished      : 2026-12-01T01:02:04.681868+00:00
++registry      : 88 migrations (100-187)
++
++Pre-flight
++  state=empty  server=18.7 (fake)
++  applied=0  pending=88  relations=0  functions=0
++
++Decision: bootstrap - initialise an empty database: baseline, 88 migrations, SQL files
++  plan: would apply 88 migration(s); read-only: nothing was changed
++
++Stages
++  [PASS] connect                  0.00s  database 'neondb'
++  [PASS] preflight                0.00s  state=empty action=bootstrap
++
++No credentials are included in this report.
+diff --git a/docs/postgres/examples/example_refused_unexpected_tables.json b/docs/postgres/examples/example_refused_unexpected_tables.json
+new file mode 100644
+index 0000000..326d338
+--- /dev/null
++++ b/docs/postgres/examples/example_refused_unexpected_tables.json
+@@ -0,0 +1,163 @@
++{
++  "credentials_in_report": false,
++  "decision": {
++    "action": "refuse",
++    "refused": true,
++    "summary": "the schema 'public' already holds 1 table(s)/view(s) and 0 function(s) but no app_schema_migrations: it was not provisioned by this tool, so it will not be touched"
++  },
++  "environment": "disposable",
++  "finished_at": "2026-12-01T01:02:04.700329+00:00",
++  "mode": "apply",
++  "preflight": {
++    "applied_versions": [],
++    "database": "neondb",
++    "function_count": 0,
++    "pending_versions": [
++      100,
++      101,
++      102,
++      103,
++      104,
++      105,
++      106,
++      107,
++      108,
++      109,
++      110,
++      111,
++      112,
++      113,
++      114,
++      115,
++      116,
++      117,
++      118,
++      119,
++      120,
++      121,
++      122,
++      123,
++      124,
++      125,
++      126,
++      127,
++      128,
++      129,
++      130,
++      131,
++      132,
++      133,
++      134,
++      135,
++      136,
++      137,
++      138,
++      139,
++      140,
++      141,
++      142,
++      143,
++      144,
++      145,
++      146,
++      147,
++      148,
++      149,
++      150,
++      151,
++      152,
++      153,
++      154,
++      155,
++      156,
++      157,
++      158,
++      159,
++      160,
++      161,
++      162,
++      163,
++      164,
++      165,
++      166,
++      167,
++      168,
++      169,
++      170,
++      171,
++      172,
++      173,
++      174,
++      175,
++      176,
++      177,
++      178,
++      179,
++      180,
++      181,
++      182,
++      183,
++      184,
++      185,
++      186,
++      187
++    ],
++    "problems": [
++      "the schema 'public' already holds 1 table(s)/view(s) and 0 function(s) but no app_schema_migrations: it was not provisioned by this tool, so it will not be touched"
++    ],
++    "relation_count": 1,
++    "schema": "public",
++    "schema_exists": true,
++    "server_version": "18.7 (fake)",
++    "state": "unexpected_objects",
++    "tracking_table_present": false,
++    "unexpected_objects": {
++      "function_total": 0,
++      "functions": [],
++      "relation_total": 1,
++      "relations": [
++        "students"
++      ]
++    }
++  },
++  "registry": {
++    "count": 88,
++    "first": 100,
++    "last": 187
++  },
++  "result": {
++    "committed": false,
++    "exit_code": 3,
++    "status": "REFUSED"
++  },
++  "stages": [
++    {
++      "headline": "database 'neondb'",
++      "ok": true,
++      "seconds": 0.0,
++      "stage": "connect"
++    },
++    {
++      "headline": "advisory lock 731113001 held until commit/rollback",
++      "ok": true,
++      "seconds": 0.0,
++      "stage": "lock"
++    },
++    {
++      "headline": "state=unexpected_objects action=refuse",
++      "ok": false,
++      "seconds": 0.0,
++      "stage": "preflight"
++    }
++  ],
++  "started_at": "2026-12-01T01:02:04+00:00",
++  "target": {
++    "database": "neondb",
++    "host": "ep-example-123.eu-west-2.aws.neon.tech",
++    "pooled_host": false,
++    "port": 5432,
++    "schema": "public"
++  },
++  "tool": "provision_postgres",
++  "tool_version": 1
++}
+\ No newline at end of file
+diff --git a/docs/postgres/examples/example_refused_unexpected_tables.txt b/docs/postgres/examples/example_refused_unexpected_tables.txt
+new file mode 100644
+index 0000000..8b5cda5
+--- /dev/null
++++ b/docs/postgres/examples/example_refused_unexpected_tables.txt
+@@ -0,0 +1,23 @@
++My School Hub - PostgreSQL provisioning report
++================================================
++result        : REFUSED (exit 3; committed=False)
++mode          : apply   environment: disposable
++target        : ep-example-123.eu-west-2.aws.neon.tech:5432  database=neondb  schema=public  pooled_host=False
++started       : 2026-12-01T01:02:04+00:00
++finished      : 2026-12-01T01:02:04.700329+00:00
++registry      : 88 migrations (100-187)
++
++Pre-flight
++  state=unexpected_objects  server=18.7 (fake)
++  applied=0  pending=88  relations=1  functions=0
++  PROBLEM: the schema 'public' already holds 1 table(s)/view(s) and 0 function(s) but no app_schema_migrations: it was not provisioned by this tool, so it will not be touched
++  unexpected objects (names only): {'relations': ['students'], 'functions': [], 'relation_total': 1, 'function_total': 0}
++
++Decision: refuse - the schema 'public' already holds 1 table(s)/view(s) and 0 function(s) but no app_schema_migrations: it was not provisioned by this tool, so it will not be touched
++
++Stages
++  [PASS] connect                  0.00s  database 'neondb'
++  [PASS] lock                     0.00s  advisory lock 731113001 held until commit/rollback
++  [FAIL] preflight                0.00s  state=unexpected_objects action=refuse
++
++No credentials are included in this report.
+diff --git a/docs/postgres/examples/example_rerun_already_provisioned.json b/docs/postgres/examples/example_rerun_already_provisioned.json
+new file mode 100644
+index 0000000..142e2cf
+--- /dev/null
++++ b/docs/postgres/examples/example_rerun_already_provisioned.json
+@@ -0,0 +1,324 @@
++{
++  "credentials_in_report": false,
++  "decision": {
++    "action": "noop",
++    "refused": false,
++    "summary": "already provisioned; nothing to apply"
++  },
++  "environment": "disposable",
++  "finished_at": "2026-12-01T01:02:04.699826+00:00",
++  "migrations": {
++    "already_applied": [
++      100,
++      101,
++      102,
++      103,
++      104,
++      105,
++      106,
++      107,
++      108,
++      109,
++      110,
++      111,
++      112,
++      113,
++      114,
++      115,
++      116,
++      117,
++      118,
++      119,
++      120,
++      121,
++      122,
++      123,
++      124,
++      125,
++      126,
++      127,
++      128,
++      129,
++      130,
++      131,
++      132,
++      133,
++      134,
++      135,
++      136,
++      137,
++      138,
++      139,
++      140,
++      141,
++      142,
++      143,
++      144,
++      145,
++      146,
++      147,
++      148,
++      149,
++      150,
++      151,
++      152,
++      153,
++      154,
++      155,
++      156,
++      157,
++      158,
++      159,
++      160,
++      161,
++      162,
++      163,
++      164,
++      165,
++      166,
++      167,
++      168,
++      169,
++      170,
++      171,
++      172,
++      173,
++      174,
++      175,
++      176,
++      177,
++      178,
++      179,
++      180,
++      181,
++      182,
++      183,
++      184,
++      185,
++      186,
++      187
++    ],
++    "applied_now": []
++  },
++  "mode": "apply",
++  "preflight": {
++    "applied_versions": [
++      100,
++      101,
++      102,
++      103,
++      104,
++      105,
++      106,
++      107,
++      108,
++      109,
++      110,
++      111,
++      112,
++      113,
++      114,
++      115,
++      116,
++      117,
++      118,
++      119,
++      120,
++      121,
++      122,
++      123,
++      124,
++      125,
++      126,
++      127,
++      128,
++      129,
++      130,
++      131,
++      132,
++      133,
++      134,
++      135,
++      136,
++      137,
++      138,
++      139,
++      140,
++      141,
++      142,
++      143,
++      144,
++      145,
++      146,
++      147,
++      148,
++      149,
++      150,
++      151,
++      152,
++      153,
++      154,
++      155,
++      156,
++      157,
++      158,
++      159,
++      160,
++      161,
++      162,
++      163,
++      164,
++      165,
++      166,
++      167,
++      168,
++      169,
++      170,
++      171,
++      172,
++      173,
++      174,
++      175,
++      176,
++      177,
++      178,
++      179,
++      180,
++      181,
++      182,
++      183,
++      184,
++      185,
++      186,
++      187
++    ],
++    "database": "neondb",
++    "function_count": 1,
++    "pending_versions": [],
++    "problems": [],
++    "relation_count": 90,
++    "schema": "public",
++    "schema_exists": true,
++    "server_version": "18.7 (fake)",
++    "shape": {
++      "missing_columns": {},
++      "missing_tables": [],
++      "ok": true,
++      "present_table_count": 89,
++      "required_table_count": 89
++    },
++    "state": "tracked",
++    "tracking_table_present": true,
++    "unexpected_objects": {
++      "function_total": 1,
++      "functions": [
++        "trg_stamp"
++      ],
++      "relation_total": 89,
++      "relations": [
++        "schools",
++        "t100",
++        "t101",
++        "t102",
++        "t103",
++        "t104",
++        "t105",
++        "t106",
++        "t107",
++        "t108",
++        "t109",
++        "t110",
++        "t111",
++        "t112",
++        "t113",
++        "t114",
++        "t115",
++        "t116",
++        "t117",
++        "t118",
++        "t119",
++        "t120",
++        "t121",
++        "t122",
++        "t123"
++      ]
++    }
++  },
++  "registry": {
++    "count": 88,
++    "first": 100,
++    "last": 187
++  },
++  "result": {
++    "committed": false,
++    "exit_code": 0,
++    "status": "ALREADY_PROVISIONED"
++  },
++  "stages": [
++    {
++      "headline": "database 'neondb'",
++      "ok": true,
++      "seconds": 0.0,
++      "stage": "connect"
++    },
++    {
++      "headline": "advisory lock 731113001 held until commit/rollback",
++      "ok": true,
++      "seconds": 0.0,
++      "stage": "lock"
++    },
++    {
++      "headline": "state=tracked action=noop",
++      "ok": true,
++      "seconds": 0.004,
++      "stage": "preflight"
++    },
++    {
++      "headline": "3/3 checks passed",
++      "ok": true,
++      "seconds": 0.005,
++      "stage": "validate"
++    }
++  ],
++  "started_at": "2026-12-01T01:02:04+00:00",
++  "target": {
++    "database": "neondb",
++    "host": "ep-example-123.eu-west-2.aws.neon.tech",
++    "pooled_host": false,
++    "port": 5432,
++    "schema": "public"
++  },
++  "tool": "provision_postgres",
++  "tool_version": 1,
++  "validation": {
++    "checks": [
++      {
++        "check": "migration tracking matches the registry",
++        "mismatched": [],
++        "missing": [],
++        "ok": true,
++        "recorded": 88,
++        "registry": 88,
++        "unexpected": []
++      },
++      {
++        "check": "required tables and columns exist",
++        "missing_columns": {},
++        "missing_tables": [],
++        "ok": true,
++        "present_tables": 89,
++        "required_tables": 89
++      },
++      {
++        "check": "catalog parity with the effective schema snapshot",
++        "ok": true,
++        "summary": {
++          "ERROR": 0,
++          "INFO": 11,
++          "WARN": 5
++        }
++      }
++    ],
++    "ok": true
++  }
++}
+\ No newline at end of file
+diff --git a/docs/postgres/examples/example_rerun_already_provisioned.txt b/docs/postgres/examples/example_rerun_already_provisioned.txt
+new file mode 100644
+index 0000000..7e8119f
+--- /dev/null
++++ b/docs/postgres/examples/example_rerun_already_provisioned.txt
+@@ -0,0 +1,30 @@
++My School Hub - PostgreSQL provisioning report
++================================================
++result        : ALREADY_PROVISIONED (exit 0; committed=False)
++mode          : apply   environment: disposable
++target        : ep-example-123.eu-west-2.aws.neon.tech:5432  database=neondb  schema=public  pooled_host=False
++started       : 2026-12-01T01:02:04+00:00
++finished      : 2026-12-01T01:02:04.699826+00:00
++registry      : 88 migrations (100-187)
++
++Pre-flight
++  state=tracked  server=18.7 (fake)
++  applied=88  pending=0  relations=90  functions=1
++  unexpected objects (names only): {'relations': ['schools', 't100', 't101', 't102', 't103', 't104', 't105', 't106', 't107', 't108', 't109', 't110', 't111', 't112', 't113', 't114', 't115', 't116', 't117', 't118', 't119', 't120', 't121', 't122', 't123'], 'functions': ['trg_stamp'], 'relation_total': 89, 'function_total': 1}
++
++Decision: noop - already provisioned; nothing to apply
++
++Stages
++  [PASS] connect                  0.00s  database 'neondb'
++  [PASS] lock                     0.00s  advisory lock 731113001 held until commit/rollback
++  [PASS] preflight                0.00s  state=tracked action=noop
++  [PASS] validate                 0.01s  3/3 checks passed
++
++Migrations applied now: 0  already applied: 88
++
++Validation: PASS
++  [PASS] migration tracking matches the registry
++  [PASS] required tables and columns exist
++  [PASS] catalog parity with the effective schema snapshot  {'ERROR': 0, 'WARN': 5, 'INFO': 11}
++
++No credentials are included in this report.
+diff --git a/tests/postgres/test_provision_postgres.py b/tests/postgres/test_provision_postgres.py
+new file mode 100644
+index 0000000..47e0928
+--- /dev/null
++++ b/tests/postgres/test_provision_postgres.py
+@@ -0,0 +1,764 @@
++"""Offline tests for tools/provision_postgres.py.
++
++No PostgreSQL server is used.  ``FakePg`` below models only what the provisioner and the real migration runner
++need: transactions (snapshot / commit / rollback), the advisory lock, the catalog queries, app_schema_migrations
++and simple CREATE TABLE / CREATE FUNCTION scripts.  It proves the provisioner's decisions, ordering, tracking,
++rollback and redaction logic; it is NOT evidence that the real SQL builds - that is what the disposable Neon
++branch run is for.
++"""
++import ast
++import copy
++import functools
++import json
++import re
++import sys
++import tempfile
++from pathlib import Path
++from types import SimpleNamespace
++
++ROOT = Path(__file__).resolve().parents[2]
++for p in (str(ROOT), str(ROOT / "tools")):
++    if p not in sys.path:
++        sys.path.insert(0, p)
++
++import provision_postgres as pp  # noqa: E402
++from pg_migrations.postgres_migrations import PostgresMigration  # noqa: E402
++
++SECRET_PW = "S3cr3tPw!x"
++SECRET_USER = "hub_owner_zz"
++DSN = f"postgresql://{SECRET_USER}:{SECRET_PW}@ep-cool-123.eu-west-2.aws.neon.tech/neondb?sslmode=require"
++POOLED_DSN = f"postgresql://{SECRET_USER}:{SECRET_PW}@ep-cool-123-pooler.eu-west-2.aws.neon.tech/neondb?sslmode=require"
++
++
++# ------------------------------------------------------------------------------------------ fake server
++class FakeLockNotAvailable(Exception):
++    def __init__(self):
++        super().__init__("canceling statement due to lock timeout")
++        self.sqlstate = "55P03"
++        self.diag = SimpleNamespace(message_primary="canceling statement due to lock timeout", message_detail=None,
++                                    message_hint=None, table_name=None, constraint_name=None, statement_position=None)
++
++
++class State:
++    def __init__(self):
++        self.schemas = {"public"}
++        self.tables = {}          # name -> [columns]
++        self.functions = set()
++        self.tracking = None      # None = table absent, else {version: (name, checksum)}
++        self.tracking_columns = ["version", "name", "checksum", "applied_at"]
++
++
++class FakePg:
++    def __init__(self, database="neondb"):
++        self.database = database
++        self.state = State()
++        self.lock_busy = False
++        self.statements = []      # every statement any connection ran (for "nothing was written" assertions)
++        self.commits = 0
++        self.connections = 0
++
++    def connect(self, dsn):
++        self.connections += 1
++        return FakeRaw(self)
++
++    def snapshot(self):
++        return copy.deepcopy(self.state.__dict__)
++
++
++class FakeRaw:
++    def __init__(self, server):
++        self.server, self.work, self.read_only, self.search_path = server, None, False, None
++        self.closed = False
++
++    def _begin(self):
++        if self.work is None:
++            self.work = copy.deepcopy(self.server.state)
++
++    def cursor(self):
++        return FakeCursor(self)
++
++    def commit(self):
++        if self.work is not None:
++            self.server.state, self.work = self.work, None
++        self.server.commits += 1
++
++    def rollback(self):
++        self.work = None
++
++    def close(self):
++        self.closed = True
++
++
++class FakeCursor:
++    def __init__(self, raw):
++        self.raw, self.rows, self.description = raw, [], None
++
++    def fetchone(self):
++        return self.rows[0] if self.rows else None
++
++    def fetchall(self):
++        return list(self.rows)
++
++    def close(self):
++        pass
++
++    def _write_check(self, s):
++        if self.raw.read_only:
++            raise RuntimeError(f"cannot execute {s[:30]!r} in a read-only transaction")
++
++    def execute(self, sql, params=None, prepare=None):
++        raw, st = self.raw, None
++        raw._begin()
++        st = raw.work
++        s = " ".join(sql.split())
++        raw.server.statements.append(s)
++        self.rows = []
++        if s.startswith("SELECT current_database()"):
++            self.rows = [(raw.server.database,)]
++        elif s.startswith("SHOW server_version"):
++            self.rows = [("18.7 (fake)",)]
++        elif s.startswith("SELECT 1 FROM pg_namespace"):
++            self.rows = [(1,)] if params[0] in st.schemas else []
++        elif s.startswith("SELECT c.relname::text FROM pg_class"):
++            names = sorted(st.tables) + (["app_schema_migrations"] if st.tracking is not None else [])
++            self.rows = [(n,) for n in sorted(names)] if params[0] in st.schemas else []
++        elif s.startswith("SELECT p.proname::text FROM pg_proc"):
++            self.rows = [(n,) for n in sorted(st.functions)] if params[0] in st.schemas else []
++        elif s.startswith("SELECT column_name::text FROM information_schema.columns"):
++            self.rows = [(c,) for c in st.tracking_columns] if params[1] == "app_schema_migrations" and st.tracking is not None else []
++        elif s.startswith("SELECT column_name FROM information_schema.columns"):
++            cols = st.tables.get(params[1], [])
++            self.rows = [(c,) for c in cols]
++        elif s.startswith("SELECT EXISTS (SELECT 1 FROM information_schema.tables"):
++            self.rows = [(params[1] in st.tables,)]
++        elif s.startswith("SELECT version, name, checksum FROM app_schema_migrations"):
++            self.rows = [(v, n, c) for v, (n, c) in sorted((st.tracking or {}).items())]
++        elif s.startswith("SET LOCAL lock_timeout"):
++            pass
++        elif s.startswith("SELECT pg_advisory_xact_lock"):
++            if raw.server.lock_busy:
++                raise FakeLockNotAvailable()
++            self.rows = [("",)]
++        elif s.startswith("SET search_path TO"):
++            raw.search_path = re.search(r'"([^"]+)"', s).group(1)
++        elif s.startswith("SELECT current_schema()::text"):
++            cur = raw.search_path or "public"
++            self.rows = [(cur, [cur])]
++        elif s.startswith("CREATE SCHEMA"):
++            self._write_check(s)
++            st.schemas.add(re.search(r'"([^"]+)"', s).group(1))
++        elif s.startswith("CREATE TABLE IF NOT EXISTS app_schema_migrations"):
++            self._write_check(s)
++            if st.tracking is None:
++                st.tracking = {}
++        elif s.startswith("INSERT INTO app_schema_migrations"):
++            self._write_check(s)
++            version, name, checksum = params
++            if version in st.tracking:
++                raise RuntimeError("duplicate key value violates unique constraint")
++            st.tracking[int(version)] = (name, checksum)
++        else:
++            self._script(s, st)
++        return self
++
++    def _script(self, s, st):
++        self._write_check(s)
++        if "-- FAIL" in s:
++            raise RuntimeError("boom: simulated failure inside a SQL script")
++        for name, cols in re.findall(r"CREATE TABLE IF NOT EXISTS (\w+) \(([^)]*)\)", s):
++            st.tables.setdefault(name, [c.strip().split()[0] for c in cols.split(",") if c.strip()])
++        for name in re.findall(r"CREATE OR REPLACE FUNCTION (\w+)", s):
++            st.functions.add(name)
++        for table, col in re.findall(r"ALTER TABLE (\w+) ADD COLUMN IF NOT EXISTS (\w+)", s):
++            if col not in st.tables[table]:
++                st.tables[table].append(col)
++
++
++# ------------------------------------------------------------------------------------------ fixtures
++_TMP = Path(tempfile.mkdtemp(prefix="provision_tests_"))
++BASE_FILE = _TMP / "base.sql"
++BASE_FILE.write_text("CREATE TABLE IF NOT EXISTS schools (id, name);\n")
++SQL_FILE = _TMP / "triggers.sql"
++SQL_FILE.write_text("CREATE OR REPLACE FUNCTION trg_stamp();\n")
++BAD_SQL_FILE = _TMP / "bad.sql"
++BAD_SQL_FILE.write_text("-- FAIL\nCREATE OR REPLACE FUNCTION trg_bad();\n")
++APPLIED = []   # (version) in the order apply() ran
++
++
++def make_migration(version, fail=False, name=None):
++    table = f"m{version}_t"
++
++    def apply(conn, _t=table, _v=version, _fail=fail):
++        if _fail:
++            raise RuntimeError(f"boom in migration {_v}")
++        conn.execute(f"CREATE TABLE IF NOT EXISTS {_t} (id, tenant_id)")
++        APPLIED.append(_v)
++
++    source = f"fake migration {version} creates {table}"
++    return PostgresMigration(version=version, name=name or f"create_{table}", apply=apply, source=source)
++
++
++def migrations(n=5, fail_at=None):
++    return [make_migration(100 + i, fail=(100 + i) == fail_at) for i in range(n)]
++
++
++def manifest(n=5):
++    t = {"schools": ["id", "name"]}
++    t.update({f"m{100 + i}_t": ["id", "tenant_id"] for i in range(n)})
++    return t
++
++
++def validators(n=5):
++    return [lambda c, s, m: pp.registry_check(c, m), lambda c, s, m: pp.shape_check(c, s, manifest(n))]
++
++
++def run(server, migs=None, *, apply=True, environment="disposable", confirm_disposable=True,
++        confirm_production_database=None, schema="public", sql_files=(SQL_FILE,), dsn=DSN, validators_=None,
++        required=None, said=None, **kw):
++    migs = migs if migs is not None else migrations()
++    said = said if said is not None else []
++    return pp.provision(
++        dsn=dsn, environment=environment, apply=apply, confirm_disposable=confirm_disposable,
++        confirm_production_database=confirm_production_database, migrations=migs, schema=schema,
++        sql_files=[str(Path(f).name) for f in sql_files], base_files=[BASE_FILE],
++        required_tables=required if required is not None else manifest(len(migs)),
++        validators=validators_ if validators_ is not None else validators(len(migs)),
++        connect=server.connect, script_runner=lambda raw, text: raw.cursor().execute(text, prepare=False),
++        say=said.append, **kw)
++
++
++def with_sql_dir(fn):
++    """provision() resolves sql_files under database/postgres; point it at the temp dir for these tests."""
++    @functools.wraps(fn)
++    def wrapper(*a, **k):
++        old = pp.PG_DIR
++        pp.PG_DIR = _TMP
++        try:
++            return fn(*a, **k)
++        finally:
++            pp.PG_DIR = old
++    return wrapper
++
++
++def status(report):
++    return report["result"]["status"], report["result"]["exit_code"]
++
++
++def written(server):
++    return [s for s in server.statements if re.match(r"(CREATE|INSERT|ALTER|DROP|UPDATE|DELETE)", s)]
++
++
++# ------------------------------------------------------------------------------------------ empty database
++@with_sql_dir
++def test_plan_on_empty_database_is_read_only():
++    server = FakePg()
++    before = server.snapshot()
++    rep = run(server, apply=False, confirm_disposable=False)
++    assert status(rep) == ("PLAN", 0)
++    assert rep["preflight"]["state"] == "empty" and rep["decision"]["action"] == "bootstrap"
++    assert rep["plan"]["would_apply"] == [100, 101, 102, 103, 104]
++    assert server.snapshot() == before and not written(server) and server.commits == 0
++    assert not any("advisory" in s for s in server.statements)          # a plan takes no lock either
++
++
++@with_sql_dir
++def test_empty_database_apply_builds_everything_and_tracks_it():
++    APPLIED.clear()
++    server = FakePg()
++    rep = run(server)
++    assert status(rep) == ("SUCCESS", 0) and rep["committed"] is True
++    st = server.state
++    assert set(st.tables) == set(manifest()) and "trg_stamp" in st.functions
++    migs = migrations()
++    assert st.tracking == {m.version: (m.name, m.checksum) for m in migs}      # name + checksum recorded
++    assert APPLIED == [100, 101, 102, 103, 104]                                # strictly ascending version order
++    assert [s["stage"] for s in rep["stages"]] == [
++        "connect", "lock", "preflight", "baseline", "migrate", "sql_files", "validate", "commit", "post_commit_verify"]
++    assert server.commits == 1                                                # ONE real commit for the whole run
++    assert all(c["ok"] for c in rep["validation"]["checks"]) and rep["migrations"]["applied_now"] == [100, 101, 102, 103, 104]
++
++
++@with_sql_dir
++def test_baseline_runs_before_migrations_and_sql_files_after():
++    server = FakePg()
++    run(server)
++    order = [s for s in server.statements if s.startswith(("CREATE TABLE IF NOT EXISTS", "CREATE OR REPLACE"))]
++    assert order[0].startswith("CREATE TABLE IF NOT EXISTS schools")
++    assert order[-1].startswith("CREATE OR REPLACE FUNCTION trg_stamp")
++    assert order.index(next(s for s in order if "app_schema_migrations" in s)) < len(order) - 1
++
++
++@with_sql_dir
++def test_new_schema_is_created_only_when_missing_and_isolated():
++    server = FakePg()
++    rep = run(server, schema="hub")
++    assert status(rep) == ("SUCCESS", 0) and "hub" in server.state.schemas
++    assert not any(s.startswith("CREATE SCHEMA") for s in run_statements_after_first(FakePg(), schema="public"))
++    try:
++        run(FakePg(), schema="bad schema; DROP")
++        assert False, "unsafe schema name accepted"
++    except ValueError:
++        pass
++
++
++def run_statements_after_first(server, **kw):
++    run(server, **kw)
++    return server.statements
++
++
++# ------------------------------------------------------------------------------------------ confirmation
++@with_sql_dir
++def test_apply_without_confirmation_is_refused_before_any_lock_or_write():
++    server = FakePg()
++    rep = run(server, confirm_disposable=False)
++    assert status(rep) == ("REFUSED", 3) and "--confirm-disposable" in rep["decision"]["summary"]
++    assert not written(server) and not any("advisory" in s for s in server.statements) and server.commits == 0
++
++
++@with_sql_dir
++def test_production_requires_exact_database_name():
++    for wrong in (None, "", "neondb2", "NEONDB", "production"):
++        server = FakePg("neondb")
++        rep = run(server, environment="production", confirm_disposable=True, confirm_production_database=wrong)
++        assert status(rep) == ("REFUSED", 3), wrong
++        assert not written(server) and server.state.tracking is None
++    server = FakePg("neondb")
++    rep = run(server, environment="production", confirm_disposable=False, confirm_production_database="neondb")
++    assert status(rep) == ("SUCCESS", 0)                 # --confirm-disposable is NOT needed (and not accepted) for production
++
++
++@with_sql_dir
++def test_disposable_flag_does_not_unlock_production():
++    server = FakePg()
++    rep = run(server, environment="production", confirm_disposable=True, confirm_production_database=None)
++    assert status(rep) == ("REFUSED", 3) and server.state.tracking is None
++
++
++# ------------------------------------------------------------------------------------------ repeated runs
++@with_sql_dir
++def test_second_run_is_a_noop():
++    server = FakePg()
++    run(server)
++    after_first = server.snapshot()
++    APPLIED.clear()
++    rep = run(server)
++    assert status(rep) == ("ALREADY_PROVISIONED", 0)
++    assert APPLIED == [] and rep["migrations"]["applied_now"] == []
++    assert server.snapshot() == after_first and server.commits == 1 and rep["result"]["committed"] is False
++
++
++@with_sql_dir
++def test_plan_on_provisioned_database_reports_nothing_to_do():
++    server = FakePg()
++    run(server)
++    rep = run(server, apply=False, confirm_disposable=False)
++    assert status(rep) == ("PLAN", 0) and rep["decision"]["action"] == "noop" and rep["plan"]["would_apply"] == []
++
++
++@with_sql_dir
++def test_upgrade_applies_only_pending_and_reapplies_sql_files():
++    server = FakePg()
++    run(server, migrations(3), required=manifest(3), validators_=validators(3))
++    APPLIED.clear()
++    rep = run(server, migrations(5))
++    assert status(rep) == ("SUCCESS", 0) and rep["decision"]["action"] == "upgrade"
++    assert APPLIED == [103, 104] and rep["migrations"]["applied_now"] == [103, 104]
++    assert rep["migrations"]["already_applied"] == [100, 101, 102]
++    assert sorted(server.state.tracking) == [100, 101, 102, 103, 104]
++    assert "baseline" not in [s["stage"] for s in rep["stages"]]              # the baseline is never re-run on a tracked DB
++
++
++# ------------------------------------------------------------------------------------------ partial failure
++@with_sql_dir
++def test_failing_migration_rolls_back_the_whole_run_and_retry_succeeds():
++    server = FakePg()
++    before = server.snapshot()
++    rep = run(server, migrations(5, fail_at=102))
++    assert status(rep) == ("FAILED", 1) and rep["rolled_back"] is True and rep["result"]["committed"] is False
++    assert "boom in migration 102" in json.dumps(rep["error"])
++    assert server.snapshot() == before and server.state.tracking is None and not server.state.tables
++    assert server.commits == 0
++    rep2 = run(server, migrations(5))                                          # fixed release: clean retry from empty
++    assert status(rep2) == ("SUCCESS", 0) and len(server.state.tracking) == 5
++
++
++@with_sql_dir
++def test_failing_sql_file_rolls_back_migrations_too():
++    server = FakePg()
++    rep = run(server, sql_files=(SQL_FILE, BAD_SQL_FILE))
++    assert status(rep) == ("FAILED", 1)
++    assert server.state.tracking is None and not server.state.tables and not server.state.functions
++
++
++@with_sql_dir
++def test_failed_validation_rolls_back_and_nothing_is_committed():
++    server = FakePg()
++    bad = [lambda c, s, m: {"check": "always fails", "ok": False}]
++    rep = run(server, validators_=bad)
++    assert status(rep) == ("FAILED", 1) and rep["validation"]["ok"] is False
++    assert server.state.tracking is None and not server.state.tables and server.commits == 0
++
++
++@with_sql_dir
++def test_failure_during_upgrade_keeps_the_previous_state_intact():
++    server = FakePg()
++    run(server, migrations(3), required=manifest(3), validators_=validators(3))
++    before = server.snapshot()
++    rep = run(server, migrations(5, fail_at=104))
++    assert status(rep) == ("FAILED", 1) and server.snapshot() == before
++    assert sorted(server.state.tracking) == [100, 101, 102]
++
++
++# ------------------------------------------------------------------------------------------ existing schema detection
++@with_sql_dir
++def test_unexpected_existing_tables_are_never_touched():
++    server = FakePg()
++    server.state.tables["students"] = ["id", "name"]
++    server.state.functions.add("legacy_fn")
++    before = server.snapshot()
++    rep = run(server)
++    assert status(rep) == ("REFUSED", 3) and rep["preflight"]["state"] == "unexpected_objects"
++    assert rep["preflight"]["unexpected_objects"]["relations"] == ["students"]
++    assert server.snapshot() == before and not written(server) and server.commits == 0
++    assert status(run(server, apply=False, confirm_disposable=False)) == ("REFUSED", 3)   # a plan reports it too
++
++
++@with_sql_dir
++def test_leftover_function_alone_counts_as_unexpected():
++    server = FakePg()
++    server.state.functions.add("some_fn")
++    assert status(run(server)) == ("REFUSED", 3)
++
++
++@with_sql_dir
++def test_tracking_rows_without_tables_is_inconsistent():
++    server = FakePg()
++    server.state.tracking = {100: ("x", "0" * 64)}
++    rep = run(server)
++    assert status(rep) == ("REFUSED", 3) and rep["preflight"]["state"] == "inconsistent_tracking"
++
++
++@with_sql_dir
++def test_bad_tracking_table_shape_is_refused():
++    server = FakePg()
++    server.state.tracking, server.state.tracking_columns = {}, ["version"]
++    server.state.tables["x"] = ["id"]
++    rep = run(server)
++    assert status(rep) == ("REFUSED", 3) and rep["preflight"]["state"] == "bad_tracking_table"
++
++
++@with_sql_dir
++def test_empty_tracking_table_only_is_treated_as_empty():
++    server = FakePg()
++    server.state.tracking = {}
++    rep = run(server)
++    assert status(rep) == ("SUCCESS", 0) and rep["preflight"]["state"] == "empty" and len(server.state.tracking) == 5
++
++
++@with_sql_dir
++def test_modified_applied_migration_is_refused():
++    server = FakePg()
++    run(server)
++    server.state.tracking[102] = ("create_m102_t", "f" * 64)
++    before = server.snapshot()
++    rep = run(server)
++    assert status(rep) == ("REFUSED", 3) and rep["preflight"]["state"] == "modified_migration"
++    assert server.snapshot() == before
++
++
++@with_sql_dir
++def test_renamed_applied_migration_is_refused():
++    server = FakePg()
++    run(server)
++    m = server.state.tracking[101]
++    server.state.tracking[101] = ("renamed", m[1])
++    assert run(server)["preflight"]["state"] == "modified_migration"
++
++
++@with_sql_dir
++def test_unknown_version_from_a_newer_release_is_refused():
++    server = FakePg()
++    run(server)
++    server.state.tracking[999] = ("future", "a" * 64)
++    rep = run(server)
++    assert status(rep) == ("REFUSED", 3) and rep["preflight"]["state"] == "unknown_migration"
++
++
++@with_sql_dir
++def test_out_of_order_pending_migration_is_refused():
++    server = FakePg()
++    run(server)
++    del server.state.tracking[101]
++    rep = run(server)
++    assert status(rep) == ("REFUSED", 3) and rep["preflight"]["state"] == "out_of_order"
++
++
++@with_sql_dir
++def test_schema_drift_on_a_fully_tracked_database_is_refused_not_repaired():
++    server = FakePg()
++    run(server)
++    del server.state.tables["m103_t"]
++    before = server.snapshot()
++    rep = run(server)
++    assert status(rep) == ("REFUSED", 3) and rep["preflight"]["state"] == "schema_drift"
++    assert "m103_t" in rep["preflight"]["shape"]["missing_tables"] and server.snapshot() == before
++
++
++# ------------------------------------------------------------------------------------------ concurrency / connection
++@with_sql_dir
++def test_concurrent_run_times_out_on_the_lock_and_changes_nothing():
++    server = FakePg()
++    server.lock_busy = True
++    rep = run(server)
++    assert status(rep) == ("LOCK_TIMEOUT", 4) and rep["rolled_back"] is True
++    assert server.state.tracking is None and not server.state.tables and server.commits == 0
++
++
++@with_sql_dir
++def test_second_process_after_first_commit_sees_provisioned_state():
++    server = FakePg()
++    first, second = run(server), run(server)          # serialised by the lock: the second inspects AFTER the first committed
++    assert status(first) == ("SUCCESS", 0) and status(second) == ("ALREADY_PROVISIONED", 0)
++
++
++@with_sql_dir
++def test_lock_is_taken_before_inspection():
++    server = FakePg()
++    run(server)
++    s = server.statements
++    lock = next(i for i, x in enumerate(s) if "pg_advisory_xact_lock" in x)
++    relations = next(i for i, x in enumerate(s) if x.startswith("SELECT c.relname"))
++    assert lock < relations and pp.LOCK_KEY == 731_113_001
++
++
++@with_sql_dir
++def test_pooled_host_is_refused_without_connecting():
++    server = FakePg()
++    rep = run(server, dsn=POOLED_DSN)
++    assert status(rep) == ("REFUSED", 3) and server.connections == 0 and "direct" in rep["decision"]["summary"].lower()
++
++
++@with_sql_dir
++def test_connection_failure_is_reported_cleanly():
++    def boom(dsn):
++        raise OSError(f"could not connect to server using {dsn}")
++    rep = pp.provision(dsn=DSN, environment="disposable", apply=False, confirm_disposable=False,
++                       confirm_production_database=None, migrations=migrations(), connect=boom, say=lambda *_: None,
++                       required_tables=manifest(), validators=validators())
++    assert status(rep) == ("CANNOT_CONNECT", 5)
++    assert SECRET_PW not in json.dumps(rep) and SECRET_USER not in json.dumps(rep)
++
++
++@with_sql_dir
++def test_plan_connection_is_marked_read_only():
++    server = FakePg()
++    seen = []
++    orig = server.connect
++
++    def connect(dsn):
++        raw = orig(dsn)
++        seen.append(raw)
++        return raw
++    pp.provision(dsn=DSN, environment="disposable", apply=False, confirm_disposable=False,
++                 confirm_production_database=None, migrations=migrations(), connect=connect, say=lambda *_: None,
++                 required_tables=manifest(), validators=validators())
++    assert seen and seen[0].read_only is True and seen[0].closed is True
++
++
++# ------------------------------------------------------------------------------------------ reports and secrets
++@with_sql_dir
++def test_reports_never_contain_credentials():
++    leaks = []
++    server = FakePg()
++    rep = run(server, said=leaks)
++    server_fail = FakePg()
++    rep_fail = run(server_fail, migrations(5, fail_at=101), said=leaks)
++
++    def failing(dsn):
++        raise OSError(f"FATAL: password authentication failed for {dsn}")
++    rep_conn = pp.provision(dsn=DSN, environment="disposable", apply=True, confirm_disposable=True,
++                            confirm_production_database=None, migrations=migrations(), connect=failing,
++                            say=leaks.append, required_tables=manifest(), validators=validators())
++    with tempfile.TemporaryDirectory() as d:
++        paths = []
++        for r in (rep, rep_fail, rep_conn):
++            paths += list(pp.write_reports(r, Path(d)))
++        blobs = [Path(p).read_text() for p in paths] + [json.dumps(rep), json.dumps(rep_fail), json.dumps(rep_conn)] + leaks
++    for blob in blobs:
++        for secret in (SECRET_PW, SECRET_USER, DSN):
++            assert secret not in blob
++    assert "ep-cool-123.eu-west-2.aws.neon.tech" in json.dumps(rep)          # host is shown, credentials are not
++    assert rep["credentials_in_report"] is False
++
++
++def test_redactor_handles_urls_conninfo_and_encoded_passwords():
++    r = pp.Redactor("postgresql://u_ser:p%40ss%21word@h.example/db")
++    text = ("conn failed postgresql://other:zzz@h2/db password=hunter2 user='bob' raw p@ss!word encoded p%40ss%21word")
++    out = r(text)
++    for leaked in ("zzz", "hunter2", "bob", "p@ss!word", "p%40ss%21word", "u_ser"):
++        assert leaked not in out
++    assert r.scrub({"a": [text], "b": {"c": text}})["a"][0] == out
++
++
++@with_sql_dir
++def test_text_and_json_reports_are_written_and_consistent():
++    server = FakePg()
++    rep = run(server)
++    with tempfile.TemporaryDirectory() as d:
++        jpath, tpath = pp.write_reports(rep, Path(d) / "nested")
++        data = json.loads(jpath.read_text())
++        text = tpath.read_text()
++    assert data["result"]["status"] == "SUCCESS" and data["registry"]["count"] == 5
++    assert "result        : SUCCESS" in text and "provisioning report" in text and "[PASS] migrate" in text
++    assert "No credentials are included" in text
++
++
++# ------------------------------------------------------------------------------------------ CLI
++@with_sql_dir
++def test_cli_requires_environment_and_has_no_dsn_option():
++    for argv in ([], ["--dsn", DSN], ["--environment", "staging"]):
++        try:
++            pp.main(argv, env={"PROVISION_DATABASE_URL": DSN})
++            assert False, argv
++        except SystemExit as e:
++            assert e.code == 2
++
++
++@with_sql_dir
++def test_cli_reads_the_url_from_the_environment_only():
++    try:
++        pp.main(["--environment", "disposable"], env={})
++        assert False
++    except SystemExit as e:
++        assert e.code == 2
++    assert pp.resolve_dsn({"DATABASE_URL": "x", "PROVISION_DATABASE_URL": "y"})[1] == "PROVISION_DATABASE_URL"
++    assert pp.resolve_dsn({"DATABASE_URL": "x"})[1] == "DATABASE_URL"
++    assert pp.resolve_dsn({"MY": "z"}, "MY") == ("z", "MY")
++
++
++@with_sql_dir
++def test_cli_rejects_a_non_postgres_url_without_echoing_it():
++    try:
++        pp.main(["--environment", "disposable"], env={"PROVISION_DATABASE_URL": "mysql://u:topsecret@h/db"})
++        assert False
++    except SystemExit as e:
++        assert e.code == 2
++
++
++@with_sql_dir
++def test_cli_end_to_end_with_injected_connection():
++    server = FakePg()
++    with tempfile.TemporaryDirectory() as d:
++        code = pp.main(["--environment", "production", "--apply", "--confirm-production-database", "neondb",
++                        "--out-dir", d], env={"PROVISION_DATABASE_URL": DSN}, connect=server.connect,
++                       migrations=migrations(), required_tables=manifest(), validators=validators(),
++                       sql_files=[SQL_FILE.name], base_files=[BASE_FILE],
++                       script_runner=lambda raw, text: raw.cursor().execute(text, prepare=False))
++        files = sorted(p.suffix for p in Path(d).iterdir())
++        blob = "".join(p.read_text() for p in Path(d).iterdir())
++    assert code == 0 and files == [".json", ".txt"] and SECRET_PW not in blob
++
++
++# ------------------------------------------------------------------------------------------ real registry / parity
++def test_real_registry_is_complete_ordered_and_checksummed():
++    import run_postgres_migrations_live as live
++    migs = live.load_migrations()
++    versions = [m.version for m in migs]
++    assert versions == sorted(set(versions)) and versions[0] == 100 and versions[-1] == 187 and len(versions) == 88
++    assert all(len(m.checksum) == 64 for m in migs)
++    assert versions == list(range(100, 188))                                   # no gaps
++
++
++def test_default_sql_files_match_the_proven_live_run_order_and_exist():
++    import run_postgres_migrations_live as live
++    names = list(live.DEFAULT_SQL_FILES)
++    assert names[0] == "postgres_timestamp_defaults.sql" and names[-1] == "postgres_business_rule_triggers.sql"
++    for n in [*names, "postgres_schema_base.sql", live.BASE_ADDITIONS_FILE]:
++        assert (ROOT / "database" / "postgres" / n).exists(), n
++
++
++def test_plan_against_the_real_registry_lists_all_88_versions():
++    import run_postgres_migrations_live as live
++    server = FakePg()
++    rep = pp.provision(dsn=DSN, environment="disposable", apply=False, confirm_disposable=False,
++                       confirm_production_database=None, migrations=live.load_migrations(), connect=server.connect,
++                       say=lambda *_: None, required_tables=None, validators=[])
++    assert status(rep) == ("PLAN", 0) and rep["plan"]["would_apply"] == list(range(100, 188))
++    assert rep["registry"] == {"count": 88, "first": 100, "last": 187} and not written(server)
++
++
++def test_sql_scripts_are_idempotent_by_construction():
++    """Re-applying the SQL files on an upgrade must be safe: no bare CREATE TABLE / TRIGGER / INDEX."""
++    import run_postgres_migrations_live as live
++    for n in [*live.DEFAULT_SQL_FILES, "postgres_schema_base.sql", live.BASE_ADDITIONS_FILE]:
++        text = (ROOT / "database" / "postgres" / n).read_text()
++        assert not re.search(r"CREATE\s+TABLE\s+(?!IF NOT EXISTS)", text, re.I), n
++        assert not re.search(r"CREATE\s+(UNIQUE\s+)?INDEX\s+(?!IF NOT EXISTS)", text, re.I), n
++        creates = len(re.findall(r"^\s*CREATE\s+TRIGGER", text, re.I | re.M))
++        drops = len(re.findall(r"DROP\s+TRIGGER\s+IF\s+EXISTS", text, re.I))
++        assert creates <= drops, n
++        assert not re.search(r"CREATE\s+FUNCTION", text, re.I), n
++
++
++def test_migrations_never_commit_or_roll_back_inside_the_single_transaction():
++    """provision_postgres defers the runner's commit; a migration that commits/rolls back itself would break atomicity."""
++    for path in (ROOT / "pg_migrations").glob("postgres_migration_1*.py"):
++        text = path.read_text()
++        assert ".commit()" not in text and ".rollback()" not in text, path.name
++    for path in (ROOT / "database" / "postgres").glob("*.sql"):
++        assert not re.search(r"\b(COMMIT|ROLLBACK|CONCURRENTLY|VACUUM)\b", path.read_text(), re.I), path.name
++
++
++def test_parity_check_fails_on_error_findings_and_reports_warnings():
++    import check_postgres_catalog_parity as parity
++    from test_live_run_and_parity_tools import perfect_catalog
++    expected = parity.load_expected(ROOT / "database" / "postgres" / "postgres_effective_schema_snapshot.json")
++    good = perfect_catalog(expected)
++    original = parity.read_catalog
++    try:
++        parity.read_catalog = lambda raw, schema: good
++        ok = pp.parity_check(SimpleNamespace(raw=None), "public")
++        assert ok["ok"] is True and ok["summary"]["ERROR"] == 0
++        broken = copy.deepcopy(good)
++        del broken["tables"]["students"]
++        parity.read_catalog = lambda raw, schema: broken
++        bad = pp.parity_check(SimpleNamespace(raw=None), "public")
++        assert bad["ok"] is False and bad["summary"]["ERROR"] >= 1 and bad["errors"]
++    finally:
++        parity.read_catalog = original
++
++
++# ------------------------------------------------------------------------------------------ application safety
++RUNTIME_MODULES = [p for p in ROOT.glob("*.py") if not p.name.startswith(("modify", "px_", "test_"))]
++
++
++def test_web_application_never_imports_or_runs_provisioning():
++    forbidden = ("provision_postgres", "run_postgres_migrations_live", "pg_migrations", "postgres_migration_registry")
++    offenders = []
++    for path in RUNTIME_MODULES:
++        tree = ast.parse(path.read_text(encoding="utf-8"))
++        for node in ast.walk(tree):
++            names = []
++            if isinstance(node, ast.Import):
++                names = [a.name for a in node.names]
++            elif isinstance(node, ast.ImportFrom):
++                names = [node.module or ""] + [a.name for a in node.names]
++            if any(any(f in n for f in forbidden) for n in names):
++                offenders.append(f"{path.name}:{node.lineno}")
++    assert not offenders, offenders
++
++
++def test_gunicorn_and_platform_start_commands_do_not_provision():
++    for name in ("Procfile", "gunicorn.conf.py", "gunicorn_conf.py", "render.yaml", "railway.json", "railway.toml",
++                 "Dockerfile", "start.sh", "wsgi.py", "nixpacks.toml", "runtime.txt"):
++        path = ROOT / name
++        if path.exists():
++            text = path.read_text(encoding="utf-8", errors="ignore")
++            assert "provision_postgres" not in text and "run_postgres_migrations" not in text, name
++
++
++def test_db_check_only_inspects_and_never_creates_the_schema():
++    src = (ROOT / "db.py").read_text(encoding="utf-8")
++    body = src[src.index("def _check_postgres_ready"):src.index("def init_db")]
++    assert "to_regclass" in body and "CREATE" not in body.upper().replace("NOT BEEN PROVISIONED", "")
++    assert "tools/provision_postgres.py" in body                            # the error tells the operator what to run
+diff --git a/tools/provision_postgres.py b/tools/provision_postgres.py
+new file mode 100644
+index 0000000..f9aee4f
+--- /dev/null
++++ b/tools/provision_postgres.py
+@@ -0,0 +1,639 @@
++#!/usr/bin/env python3
++"""Guarded PostgreSQL provisioning for My School Hub.
++
++Provisions (or safely upgrades) the PostgreSQL schema from the project's reviewed, verified definitions - it adds
++no schema of its own:
++
++    1. baseline   database/postgres/postgres_schema_base.sql + postgres_schema_base_additions.sql
++    2. migrate    every migration in pg_migrations/postgres_migration_registry.py (100-187), in version order,
++                  through the real runner (pg_migrations/postgres_migrations.py), tracked in app_schema_migrations
++    3. sql        the generated SQL files (defaults, uniqueness, triggers), in the order the live run proved
++    4. validate   tracking rows == registry (version, name, checksum); required tables/columns present;
++                  catalog parity against the effective schema snapshot has 0 ERROR findings
++
++All of it runs in ONE transaction under an advisory lock, so a failure at any point rolls back completely: the
++database is left exactly as it was found.  Nothing is committed until validation passes.
++
++Safety rules (each is enforced in code and covered by tests)
++    * default mode is --plan: read-only inspection, nothing is written
++    * --apply needs --environment disposable|production and the matching confirmation:
++        disposable -> --confirm-disposable
++        production -> --confirm-production-database <exact database name reported by the server>
++    * refuses a pooled (PgBouncer, "-pooler") host: provisioning needs a direct connection
++    * refuses any target that already holds tables/functions it did not create (no app_schema_migrations):
++      it never adopts, drops, truncates, resets or alters unexpected objects or rows
++    * refuses a tracked database whose applied migrations were edited, are unknown, or have gaps
++    * repeated runs are no-ops; concurrent runs serialise on pg_advisory_xact_lock and the second one re-inspects
++    * the connection string is read from the environment only (never argv) and never written to a report/log
++    * it is never imported or run by the web application; Gunicorn startup does not provision anything
++
++Usage (repository root; needs `pip install -r requirements-postgres.txt`):
++    export PROVISION_DATABASE_URL='postgresql://USER:PASSWORD@ep-xxxx.region.aws.neon.tech/neondb?sslmode=require'
++    python tools/provision_postgres.py --environment disposable                       # plan (read-only)
++    python tools/provision_postgres.py --environment disposable --apply --confirm-disposable
++    python tools/provision_postgres.py --environment production --apply --confirm-production-database neondb
++    python tools/provision_postgres.py --dry-run                                      # no database needed
++
++Exit codes: 0 success / already provisioned / plan   1 apply failed (rolled back)   2 usage error
++            3 refused (safety rule)   4 another provisioning run holds the lock   5 cannot connect / driver missing
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import os
++import re
++import sys
++import time
++from datetime import datetime, timezone
++from pathlib import Path
++from typing import Any, Callable, Sequence
++from urllib.parse import unquote, urlsplit
++
++ROOT = Path(__file__).resolve().parents[1]
++PG_DIR = ROOT / "database" / "postgres"
++REQUIRED_SCHEMA_FILE = ROOT / "database" / "postgres" / "postgres_required_schema.json"
++for _p in (str(ROOT), str(ROOT / "tools")):
++    if _p not in sys.path:
++        sys.path.insert(0, _p)
++
++from pg_migrations.postgres_migrations import PostgresMigration, run_postgres_migrations  # noqa: E402
++from pg_runtime.postgres_script import (  # noqa: E402
++    assert_isolated, execute_script, is_pooled_dsn, quote_schema, set_isolated_search_path)
++
++TOOL_VERSION = 1
++# Same key as the migration runner's default: provisioning and any other runner use serialise with each other.
++LOCK_KEY = 731_113_001
++TRACKING_TABLE = "app_schema_migrations"
++TRACKING_COLUMNS = ("version", "name", "checksum", "applied_at")
++DSN_ENV_ORDER = ("PROVISION_DATABASE_URL", "DATABASE_URL_DIRECT", "DATABASE_URL", "POSTGRES_DSN")
++
++EXIT_OK, EXIT_FAILED, EXIT_REFUSED, EXIT_LOCKED, EXIT_CONNECT = 0, 1, 3, 4, 5
++
++
++# ---------------------------------------------------------------------------------------------- credentials
++class Redactor:
++    """Removes the DSN, its user name and its password from any text that may be printed or written."""
++
++    _URL_CREDS = re.compile(r"(postgres(?:ql)?://)[^@\s/]*@", re.IGNORECASE)
++    _CONNINFO = re.compile(r"\b(password|passfile|user)\s*=\s*('[^']*'|\S+)", re.IGNORECASE)
++
++    def __init__(self, dsn: str | None = None):
++        self.secrets: list[str] = []
++        if dsn:
++            self.secrets.append(dsn)
++            try:
++                parts = urlsplit(dsn)
++                for value in (parts.username, parts.password):
++                    if value:
++                        self.secrets += [value, unquote(value)]
++            except ValueError:
++                pass
++        self.secrets = sorted({s for s in self.secrets if s and len(s) >= 3}, key=len, reverse=True)
++
++    def __call__(self, text: Any) -> Any:
++        if not isinstance(text, str):
++            return text
++        for secret in self.secrets:
++            text = text.replace(secret, "***")
++        text = self._URL_CREDS.sub(r"\1***@", text)
++        return self._CONNINFO.sub(lambda m: f"{m.group(1)}=***", text)
++
++    def scrub(self, obj: Any) -> Any:
++        if isinstance(obj, str):
++            return self(obj)
++        if isinstance(obj, dict):
++            return {self(str(k)): self.scrub(v) for k, v in obj.items()}
++        if isinstance(obj, (list, tuple)):
++            return [self.scrub(v) for v in obj]
++        return obj
++
++
++def parse_target(dsn: str) -> dict[str, Any]:
++    """Host/port/database of a postgres URL - never user, password or query parameters."""
++    if not isinstance(dsn, str) or not dsn.lower().startswith(("postgresql://", "postgres://")):
++        raise ValueError("the connection string must be a postgresql:// (or postgres://) URL")
++    parts = urlsplit(dsn)
++    database = unquote(parts.path.lstrip("/"))
++    if not parts.hostname or not database:
++        raise ValueError("the connection string must include a host and a database name")
++    return {"host": parts.hostname, "port": parts.port or 5432, "database_in_url": database,
++            "pooled_host": is_pooled_dsn(dsn)}
++
++
++def resolve_dsn(env: dict[str, str], env_name: str | None = None) -> tuple[str | None, str | None]:
++    names = (env_name,) if env_name else DSN_ENV_ORDER
++    for name in names:
++        value = (env.get(name) or "").strip()
++        if value:
++            return value, name
++    return None, None
++
++
++# ---------------------------------------------------------------------------------------------- connection
++class ProvisionConn:
++    """One raw psycopg connection == one transaction.
++
++    The migration runner calls ``commit()`` when it finishes; here that is DEFERRED so the baseline, every
++    migration, the SQL files and the validation form a single all-or-nothing transaction. ``commit_for_real()``
++    is called exactly once, by the provisioner, after validation passed.  ``rollback()`` is always real.
++    """
++
++    def __init__(self, raw: Any, schema: str, script_runner: Callable[[Any, str], None] = execute_script):
++        self.raw, self.schema, self._script_runner = raw, schema, script_runner
++        self.deferred_commits = 0
++
++    def execute(self, sql: str, params=None):
++        from pg_runtime.postgres_dbapi import PostgresCursorAdapter
++        return PostgresCursorAdapter(self.raw.cursor()).execute(sql, params)
++
++    def scalar(self, sql: str, params=None):
++        row = self.execute(sql, params).fetchone()
++        return None if row is None else row[0]
++
++    def rows(self, sql: str, params=None) -> list:
++        return list(self.execute(sql, params).fetchall())
++
++    def script(self, text: str) -> None:
++        assert_isolated(self.raw, self.schema)          # never run a script unless only the target schema is searched
++        self._script_runner(self.raw, text)
++
++    def commit(self) -> None:                           # called by run_postgres_migrations
++        self.deferred_commits += 1
++
++    def rollback(self) -> None:
++        self.raw.rollback()
++
++    def commit_for_real(self) -> None:
++        self.raw.commit()
++
++
++# ---------------------------------------------------------------------------------------------- inspection
++_RELATIONS_SQL = (
++    "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
++    "WHERE n.nspname = ? AND c.relkind IN ('r','p','v','m','S','f') "
++    "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid "
++    "AND d.deptype IN ('e','a','i')) ORDER BY 1"   # extension-owned objects and table-owned sequences are not "ours"
++)
++_FUNCTIONS_SQL = (
++    "SELECT p.proname::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
++    "WHERE n.nspname = ? AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass "
++    "AND d.objid = p.oid AND d.deptype = 'e') ORDER BY 1"
++)
++_TRACKING_COLUMNS_SQL = ("SELECT column_name::text FROM information_schema.columns "
++                         "WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position")
++_TRACKING_ROWS_SQL = f"SELECT version, name, checksum FROM {TRACKING_TABLE} ORDER BY version"
++
++
++def inspect_target(conn: ProvisionConn, schema: str, migrations: Sequence[PostgresMigration],
++                   required_tables: dict[str, list[str]] | None = None) -> dict[str, Any]:
++    """Read-only classification of the target.  ``state`` is one of:
++
++    empty | tracked | unexpected_objects | inconsistent_tracking | bad_tracking_table |
++    modified_migration | unknown_migration | out_of_order | schema_drift
++    """
++    registry = {m.version: m for m in migrations}
++    pre: dict[str, Any] = {
++        "database": conn.scalar("SELECT current_database()"),
++        "server_version": conn.scalar("SHOW server_version"),
++        "schema": schema,
++        "schema_exists": conn.scalar("SELECT 1 FROM pg_namespace WHERE nspname = ?", (schema,)) is not None,
++    }
++    relations = [r[0] for r in conn.rows(_RELATIONS_SQL, (schema,))] if pre["schema_exists"] else []
++    functions = [r[0] for r in conn.rows(_FUNCTIONS_SQL, (schema,))] if pre["schema_exists"] else []
++    tracking = TRACKING_TABLE in relations
++    others = [r for r in relations if r != TRACKING_TABLE]
++    pre.update(relation_count=len(relations), function_count=len(functions), tracking_table_present=tracking,
++               applied_versions=[], pending_versions=[m.version for m in migrations], problems=[])
++    if others or functions:
++        pre["unexpected_objects"] = {"relations": others[:25], "functions": functions[:25],
++                                     "relation_total": len(others), "function_total": len(functions)}
++
++    if not tracking:
++        if others or functions:
++            pre["state"] = "unexpected_objects"
++            pre["problems"].append(
++                f"the schema {schema!r} already holds {len(others)} table(s)/view(s) and {len(functions)} function(s) "
++                f"but no {TRACKING_TABLE}: it was not provisioned by this tool, so it will not be touched")
++        else:
++            pre["state"] = "empty"
++        return pre
++
++    columns = [r[0] for r in conn.rows(_TRACKING_COLUMNS_SQL, (schema, TRACKING_TABLE))]
++    missing_cols = [c for c in TRACKING_COLUMNS if c not in columns]
++    if missing_cols:
++        pre["state"] = "bad_tracking_table"
++        pre["problems"].append(f"{TRACKING_TABLE} lacks column(s) {missing_cols}; refusing to use it")
++        return pre
++    applied = {int(r[0]): {"name": str(r[1]), "checksum": str(r[2]).strip()} for r in conn.rows(_TRACKING_ROWS_SQL)}
++    pre["applied_versions"] = sorted(applied)
++
++    if not others and not functions:
++        if applied:
++            pre["state"] = "inconsistent_tracking"
++            pre["problems"].append(f"{TRACKING_TABLE} lists {len(applied)} applied migration(s) but no other table exists")
++        else:
++            pre["state"] = "empty"                       # only an empty tracking table (e.g. an earlier rolled-back start)
++            pre["tracking_table_empty"] = True
++        return pre
++
++    unknown = sorted(set(applied) - set(registry))
++    changed = sorted(v for v in applied if v in registry and (
++        applied[v]["checksum"] != registry[v].checksum or applied[v]["name"] != registry[v].name))
++    pending = [m.version for m in migrations if m.version not in applied]
++    pre["pending_versions"] = pending
++    if unknown:
++        pre["state"] = "unknown_migration"
++        pre["problems"].append(f"the database records migration version(s) {unknown[:10]} that this release does not "
++                               "contain (provisioned by a different or newer release)")
++    elif changed:
++        pre["state"] = "modified_migration"
++        pre["problems"].append(f"applied migration(s) {changed[:10]} no longer match their recorded checksum/name; "
++                               "never edit an applied migration - add a new one")
++    elif pending and applied and min(pending) < max(applied):
++        pre["state"] = "out_of_order"
++        pre["problems"].append(f"pending migration(s) {[v for v in pending if v < max(applied)][:10]} are older than the "
++                               f"newest applied version {max(applied)}")
++    else:
++        pre["state"] = "tracked"
++        if required_tables and not pending:
++            from pg_runtime.postgres_schema import validate_schema_shape
++            shape = validate_schema_shape(conn, required_tables, schema)
++            pre["shape"] = {k: shape[k] for k in ("ok", "required_table_count", "present_table_count",
++                                                  "missing_tables", "missing_columns")}
++            if not shape["ok"]:
++                pre["state"] = "schema_drift"
++                pre["problems"].append("every migration is recorded as applied but required tables/columns are missing")
++    return pre
++
++
++def decide(pre: dict[str, Any], migrations: Sequence[PostgresMigration]) -> dict[str, Any]:
++    state = pre["state"]
++    if state == "empty":
++        return {"action": "bootstrap", "refused": False,
++                "summary": f"initialise an empty database: baseline, {len(migrations)} migrations, SQL files"}
++    if state == "tracked" and pre["pending_versions"]:
++        return {"action": "upgrade", "refused": False,
++                "summary": f"apply {len(pre['pending_versions'])} pending migration(s) and re-apply the idempotent SQL files"}
++    if state == "tracked":
++        return {"action": "noop", "refused": False, "summary": "already provisioned; nothing to apply"}
++    return {"action": "refuse", "refused": True, "summary": "; ".join(pre["problems"]) or state}
++
++
++# ---------------------------------------------------------------------------------------------- validation
++def registry_check(conn: ProvisionConn, migrations: Sequence[PostgresMigration]) -> dict[str, Any]:
++    rows = {int(r[0]): (str(r[1]), str(r[2]).strip()) for r in conn.rows(_TRACKING_ROWS_SQL)}
++    want = {m.version: (m.name, m.checksum) for m in migrations}
++    missing = sorted(set(want) - set(rows))
++    extra = sorted(set(rows) - set(want))
++    wrong = sorted(v for v in set(want) & set(rows) if rows[v] != want[v])
++    ok = not (missing or extra or wrong)
++    return {"check": "migration tracking matches the registry", "ok": ok, "registry": len(want), "recorded": len(rows),
++            "missing": missing[:20], "unexpected": extra[:20], "mismatched": wrong[:20]}
++
++
++def shape_check(conn: ProvisionConn, schema: str, required_tables: dict[str, list[str]]) -> dict[str, Any]:
++    from pg_runtime.postgres_schema import validate_schema_shape
++    r = validate_schema_shape(conn, required_tables, schema)
++    return {"check": "required tables and columns exist", "ok": r["ok"], "required_tables": r["required_table_count"],
++            "present_tables": r["present_table_count"], "missing_tables": r["missing_tables"][:20],
++            "missing_columns": dict(list(r["missing_columns"].items())[:20])}
++
++
++def parity_check(conn: ProvisionConn, schema: str) -> dict[str, Any]:
++    """Catalog parity against the effective schema snapshot; ERROR findings fail provisioning, WARN/INFO are reported."""
++    import check_postgres_catalog_parity as parity
++    expected = parity.load_expected(PG_DIR / "postgres_effective_schema_snapshot.json")
++    report = parity.build_report(expected, parity.read_catalog(conn.raw, schema))
++    s = report["summary"]
++    errors = [f for f in report["findings"] if f["severity"] == "ERROR"]
++    return {"check": "catalog parity with the effective schema snapshot", "ok": s["ERROR"] == 0, "summary": s,
++            "errors": errors[:20], "warnings": [f for f in report["findings"] if f["severity"] == "WARN"][:20]}
++
++
++def default_validators(required_tables: dict[str, list[str]] | None) -> list[Callable]:
++    checks: list[Callable] = [lambda c, s, m: registry_check(c, m)]
++    if required_tables:
++        checks.append(lambda c, s, m: shape_check(c, s, required_tables))
++    checks.append(lambda c, s, m: parity_check(c, s))
++    return checks
++
++
++# ---------------------------------------------------------------------------------------------- the run
++class Stages:
++    def __init__(self, say: Callable[[str], None]):
++        self.items: list[dict[str, Any]] = []
++        self._say = say
++
++    def add(self, name: str, ok: bool, t0: float, **details) -> dict[str, Any]:
++        entry = {"stage": name, "ok": ok, "seconds": round(time.time() - t0, 3), **details}
++        self.items.append(entry)
++        self._say(f"[{'PASS' if ok else 'FAIL'}] {name} ({entry['seconds']:.2f}s) {details.get('headline', '')}".rstrip())
++        return entry
++
++
++def _sql_files(sql_files: Sequence[str]) -> list[Path]:
++    return [PG_DIR / name for name in sql_files]
++
++
++def run_apply(conn: ProvisionConn, *, schema: str, migrations: Sequence[PostgresMigration], stages: Stages,
++              sql_files: Sequence[str], base_files: Sequence[Path], required_tables, validators,
++              pre: dict[str, Any], action: str) -> dict[str, Any]:
++    """Do the work inside the open transaction. Raises on any failure; the caller rolls back."""
++    result: dict[str, Any] = {"applied_now": [], "already_applied": list(pre.get("applied_versions", []))}
++    if action == "bootstrap" and not pre["schema_exists"]:
++        conn.execute(f"CREATE SCHEMA {quote_schema(schema)}")
++    set_isolated_search_path(conn.raw, schema)             # only the target schema is searched, for every action
++    if action == "bootstrap":
++        t0 = time.time()
++        for path in base_files:
++            conn.script(path.read_text(encoding="utf-8"))
++        stages.add("baseline", True, t0, headline=", ".join(p.name for p in base_files))
++    t0 = time.time()
++    applied = run_postgres_migrations(conn, list(migrations), lock_key=LOCK_KEY)
++    result["applied_now"] = applied
++    stages.add("migrate", True, t0, applied_count=len(applied), headline=f"applied {len(applied)} of {len(migrations)}")
++    t0 = time.time()
++    for path in _sql_files(sql_files):
++        conn.script(path.read_text(encoding="utf-8"))
++    stages.add("sql_files", True, t0, headline=f"{len(sql_files)} files")
++    return result
++
++
++def provision(*, dsn: str, environment: str, apply: bool, confirm_disposable: bool, confirm_production_database: str | None,
++              migrations: Sequence[PostgresMigration], schema: str = "public", lock_timeout_s: int = 120,
++              sql_files: Sequence[str] | None = None, base_files: Sequence[Path] | None = None,
++              required_tables: dict[str, list[str]] | None = None, validators: Sequence[Callable] | None = None,
++              connect: Callable[[str], Any] | None = None, script_runner: Callable[[Any, str], None] = execute_script,
++              say: Callable[[str], None] = print) -> dict[str, Any]:
++    """Run (or plan) provisioning and return the report dict. Never raises for expected failures."""
++    import run_postgres_migrations_live as live
++    redact = Redactor(dsn)
++    sql_files = list(sql_files if sql_files is not None else live.DEFAULT_SQL_FILES)
++    base_files = list(base_files if base_files is not None else
++                      [PG_DIR / "postgres_schema_base.sql", PG_DIR / live.BASE_ADDITIONS_FILE])
++    quote_schema(schema)                                   # rejects unsafe schema names up front
++    validators = list(validators if validators is not None else default_validators(required_tables))
++    migrations = sorted(migrations, key=lambda m: m.version)
++    stages = Stages(lambda text: say(redact(text)))
++    started = datetime.now(timezone.utc)
++    report: dict[str, Any] = {
++        "tool": "provision_postgres", "tool_version": TOOL_VERSION, "mode": "apply" if apply else "plan",
++        "environment": environment, "started_at": started.isoformat(),
++        "registry": {"count": len(migrations), "first": migrations[0].version if migrations else None,
++                     "last": migrations[-1].version if migrations else None},
++        "target": {**{k: v for k, v in parse_target(dsn).items() if k != "database_in_url"}, "schema": schema},
++        "stages": stages.items, "credentials_in_report": False,
++    }
++
++    def finish(status: str, code: int, **extra) -> dict[str, Any]:
++        report.update(extra)
++        report["result"] = {"status": status, "exit_code": code, "committed": bool(report.get("committed"))}
++        report["finished_at"] = datetime.now(timezone.utc).isoformat()
++        return redact.scrub(report)
++
++    if report["target"]["pooled_host"]:
++        say("refusing: the connection string uses Neon's pooled (-pooler) host. Provisioning needs the DIRECT host.")
++        return finish("REFUSED", EXIT_REFUSED, decision={"action": "refuse", "refused": True,
++                      "summary": "pooled (PgBouncer) host; use the direct host"})
++
++    # ---- connect
++    t0 = time.time()
++    try:
++        raw = (connect or _default_connect)(dsn)
++    except Exception as exc:
++        stages.add("connect", False, t0, error=live.describe_error(exc))
++        return finish("CANNOT_CONNECT", EXIT_CONNECT, decision={"action": "none", "refused": False,
++                      "summary": "could not connect"})
++    conn = ProvisionConn(raw, schema, script_runner)
++    try:
++        if not apply:
++            try:
++                raw.read_only = True                      # a plan can never write, whatever happens below
++            except Exception:
++                pass
++        db_name = conn.scalar("SELECT current_database()")
++        report["target"]["database"] = db_name
++        stages.add("connect", True, t0, headline=f"database {db_name!r}")
++
++        # ---- confirmation gate: before any lock or write
++        if apply:
++            if environment == "production":
++                if confirm_production_database != db_name:
++                    conn.rollback()
++                    return finish("REFUSED", EXIT_REFUSED, decision={"action": "refuse", "refused": True, "summary": (
++                        "production apply needs --confirm-production-database <name>; it must equal the database name "
++                        f"reported by the server ({db_name!r}); got {confirm_production_database!r}")})
++            elif not confirm_disposable:
++                conn.rollback()
++                return finish("REFUSED", EXIT_REFUSED, decision={"action": "refuse", "refused": True,
++                              "summary": "apply on a disposable database needs --confirm-disposable"})
++
++        # ---- lock (apply only), then inspect UNDER the lock so a concurrent run's result is seen
++        if apply:
++            t0 = time.time()
++            conn.execute(f"SET LOCAL lock_timeout = '{int(lock_timeout_s)}s'")
++            conn.execute("SELECT pg_advisory_xact_lock(?)", (LOCK_KEY,))
++            stages.add("lock", True, t0, headline=f"advisory lock {LOCK_KEY} held until commit/rollback")
++        t0 = time.time()
++        pre = inspect_target(conn, schema, migrations, required_tables)
++        decision = decide(pre, migrations)
++        report.update(preflight=pre, decision=decision)
++        stages.add("preflight", not decision["refused"], t0, headline=f"state={pre['state']} action={decision['action']}")
++        if decision["refused"]:
++            conn.rollback()
++            return finish("REFUSED", EXIT_REFUSED)
++        if not apply:
++            conn.rollback()
++            return finish("PLAN", EXIT_OK, plan={"would_apply": pre["pending_versions"] if decision["action"] != "noop" else [],
++                          "sql_files": sql_files if decision["action"] != "noop" else [],
++                          "note": "read-only: nothing was changed"})
++
++        # ---- apply (single transaction)
++        action = decision["action"]
++        if action != "noop":
++            if environment == "production" and action == "upgrade":
++                say("note: upgrading an already-provisioned production database")
++            report["migrations"] = run_apply(conn, schema=schema, migrations=migrations, stages=stages,
++                                             sql_files=sql_files, base_files=base_files,
++                                             required_tables=required_tables, validators=validators, pre=pre, action=action)
++        else:
++            set_isolated_search_path(raw, schema)
++            report["migrations"] = {"applied_now": [], "already_applied": pre["applied_versions"]}
++
++        t0 = time.time()
++        checks = [v(conn, schema, migrations) for v in validators]
++        ok = all(c["ok"] for c in checks)
++        report["validation"] = {"ok": ok, "checks": checks}
++        stages.add("validate", ok, t0, headline=f"{sum(1 for c in checks if c['ok'])}/{len(checks)} checks passed")
++        if not ok:
++            conn.rollback()
++            return finish("FAILED", EXIT_FAILED, error={"message": "validation failed; the whole transaction was rolled back"})
++        if action == "noop":
++            conn.rollback()
++            return finish("ALREADY_PROVISIONED", EXIT_OK)
++
++        t0 = time.time()
++        conn.commit_for_real()
++        report["committed"] = True
++        stages.add("commit", True, t0, headline="committed")
++        t0 = time.time()
++        final = registry_check(conn, migrations)
++        conn.rollback()                                   # end the read-only verification transaction
++        stages.add("post_commit_verify", final["ok"], t0, headline=f"{final['recorded']} migrations recorded")
++        report["post_commit"] = final
++        return finish("SUCCESS" if final["ok"] else "FAILED", EXIT_OK if final["ok"] else EXIT_FAILED)
++    except Exception as exc:
++        try:
++            conn.rollback()
++        except Exception:
++            pass
++        err = live.describe_error(exc)
++        locked = err.get("sqlstate") == "55P03" or "lock timeout" in str(err.get("message", "")).lower() \
++            or "lock timeout" in str(err.get("primary", "")).lower()
++        stages.add("failed", False, time.time(), error=err,
++                   headline="another provisioning run holds the lock" if locked else "rolled back")
++        return finish("LOCK_TIMEOUT" if locked else "FAILED", EXIT_LOCKED if locked else EXIT_FAILED, error=err,
++                      rolled_back=not report.get("committed"))
++    finally:
++        try:
++            raw.close()
++        except Exception:
++            pass
++
++
++def _default_connect(dsn: str):
++    import psycopg
++    from pg_runtime.postgres_dbapi import hybrid_row_factory
++    return psycopg.connect(dsn, row_factory=hybrid_row_factory, prepare_threshold=0, connect_timeout=10)
++
++
++# ---------------------------------------------------------------------------------------------- reports
++def render_text(report: dict[str, Any]) -> str:
++    t, r = report["target"], report["result"]
++    lines = ["My School Hub - PostgreSQL provisioning report", "=" * 48,
++             f"result        : {r['status']} (exit {r['exit_code']}; committed={r['committed']})",
++             f"mode          : {report['mode']}   environment: {report['environment']}",
++             f"target        : {t.get('host')}:{t.get('port')}  database={t.get('database')}  schema={t['schema']}  "
++             f"pooled_host={t['pooled_host']}",
++             f"started       : {report['started_at']}", f"finished      : {report.get('finished_at')}",
++             f"registry      : {report['registry']['count']} migrations "
++             f"({report['registry']['first']}-{report['registry']['last']})"]
++    pre = report.get("preflight")
++    if pre:
++        lines += ["", "Pre-flight", f"  state={pre['state']}  server={pre.get('server_version')}",
++                  f"  applied={len(pre['applied_versions'])}  pending={len(pre['pending_versions'])}  "
++                  f"relations={pre['relation_count']}  functions={pre['function_count']}"]
++        lines += [f"  PROBLEM: {p}" for p in pre["problems"]]
++        if pre.get("unexpected_objects"):
++            lines.append(f"  unexpected objects (names only): {pre['unexpected_objects']}")
++    if report.get("decision"):
++        lines += ["", f"Decision: {report['decision']['action']} - {report['decision']['summary']}"]
++    if report.get("plan"):
++        lines += [f"  plan: would apply {len(report['plan']['would_apply'])} migration(s); {report['plan']['note']}"]
++    lines += ["", "Stages"]
++    lines += [f"  [{'PASS' if s['ok'] else 'FAIL'}] {s['stage']:<20} {s['seconds']:>8.2f}s  {s.get('headline', '')}"
++              for s in report["stages"]]
++    if report.get("migrations"):
++        m = report["migrations"]
++        lines += ["", f"Migrations applied now: {len(m['applied_now'])}  already applied: {len(m['already_applied'])}"]
++    if report.get("validation"):
++        lines += ["", f"Validation: {'PASS' if report['validation']['ok'] else 'FAIL'}"]
++        for c in report["validation"]["checks"]:
++            extra = f"  {c['summary']}" if "summary" in c else ""
++            lines.append(f"  [{'PASS' if c['ok'] else 'FAIL'}] {c['check']}{extra}")
++    if report.get("error"):
++        lines += ["", f"Error: {report['error']}"]
++    lines += ["", "No credentials are included in this report."]
++    return "\n".join(lines) + "\n"
++
++
++def write_reports(report: dict[str, Any], out_dir: Path) -> tuple[Path, Path]:
++    out_dir.mkdir(parents=True, exist_ok=True)
++    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
++    base = out_dir / f"provision_{report['environment']}_{report['mode']}_{stamp}"
++    jpath, tpath = base.with_suffix(".json"), base.with_suffix(".txt")
++    jpath.write_text(json.dumps(report, indent=2, sort_keys=True, default=str), encoding="utf-8")
++    tpath.write_text(render_text(report), encoding="utf-8")
++    return jpath, tpath
++
++
++# ---------------------------------------------------------------------------------------------- CLI
++def build_parser() -> argparse.ArgumentParser:
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--environment", choices=("disposable", "production"),
++                    help="required: what the target database is (there is no default)")
++    ap.add_argument("--apply", action="store_true", help="modify the database (default is a read-only plan)")
++    ap.add_argument("--confirm-disposable", action="store_true",
++                    help="apply on a disposable (throw-away) database, e.g. a Neon test branch")
++    ap.add_argument("--confirm-production-database", metavar="DBNAME",
++                    help="apply on production: must equal the database name the server reports")
++    ap.add_argument("--dsn-env", metavar="VAR", help=f"environment variable holding the DIRECT connection URL "
++                    f"(default: first set of {', '.join(DSN_ENV_ORDER)}). There is deliberately no --dsn option.")
++    ap.add_argument("--schema", default="public", help="target schema (default: public, where the application reads)")
++    ap.add_argument("--lock-timeout", type=int, default=120, metavar="SECONDS",
++                    help="how long to wait for a concurrent provisioning run (default 120)")
++    ap.add_argument("--out-dir", default="provisioning_reports", help="where the TXT and JSON reports are written")
++    ap.add_argument("--dry-run", action="store_true", help="validate the local registry and files only; no database")
++    return ap
++
++
++def dry_run(say: Callable[[str], None] = print) -> int:
++    import run_postgres_migrations_live as live
++    migs = live.load_migrations()
++    versions = [m.version for m in migs]
++    gaps = sorted(set(range(versions[0], versions[-1] + 1)) - set(versions))
++    files = [PG_DIR / "postgres_schema_base.sql", PG_DIR / live.BASE_ADDITIONS_FILE, *_sql_files(live.DEFAULT_SQL_FILES)]
++    say(f"migrations: {len(migs)} (versions {versions[0]}-{versions[-1]})  gaps: {gaps or 'none'}  "
++        f"duplicates: {len(versions) != len(set(versions))}")
++    say(f"every migration has a 64-char checksum: {all(len(m.checksum) == 64 for m in migs)}")
++    missing = [p.name for p in files if not p.exists()]
++    for p in files:
++        say(f"{'ok     ' if p.exists() else 'MISSING'} {p.name}")
++    try:
++        import psycopg  # noqa: F401
++        say("psycopg: installed")
++    except ImportError:
++        say("psycopg: NOT installed (pip install -r requirements-postgres.txt) - required for a real run")
++    return 0 if not gaps and not missing else EXIT_REFUSED
++
++
++def main(argv: Sequence[str] | None = None, *, env: dict[str, str] | None = None,
++         connect: Callable[[str], Any] | None = None, **overrides) -> int:
++    ap = build_parser()
++    args = ap.parse_args(argv)
++    env = dict(os.environ if env is None else env)
++    if args.dry_run:
++        return dry_run()
++    if not args.environment:
++        ap.error("--environment disposable|production is required (there is no default)")
++    dsn, source = resolve_dsn(env, args.dsn_env)
++    if not dsn:
++        ap.error(f"set the connection URL in {args.dsn_env or ' / '.join(DSN_ENV_ORDER)}")
++    try:
++        parse_target(dsn)
++    except ValueError as exc:
++        ap.error(Redactor(dsn)(str(exc)))
++    if connect is None:
++        try:
++            import psycopg  # noqa: F401
++        except ImportError as exc:
++            print(f"psycopg 3 is required: {exc}. Run: pip install -r requirements-postgres.txt", file=sys.stderr)
++            return EXIT_CONNECT
++    import run_postgres_migrations_live as live
++    required = json.loads(REQUIRED_SCHEMA_FILE.read_text(encoding="utf-8"))["tables"]
++    print(f"connection URL taken from ${source} (not printed)")
++    report = provision(dsn=dsn, environment=args.environment, apply=args.apply,
++                       confirm_disposable=args.confirm_disposable,
++                       confirm_production_database=args.confirm_production_database,
++                       migrations=overrides.pop("migrations", None) or live.load_migrations(), schema=args.schema,
++                       lock_timeout_s=args.lock_timeout, required_tables=overrides.pop("required_tables", required),
++                       connect=connect, **overrides)
++    jpath, tpath = write_reports(report, Path(args.out_dir))
++    print(f"\n{report['result']['status']}: {report.get('decision', {}).get('summary', '')}")
++    print(f"reports: {tpath}  {jpath}")
++    return report["result"]["exit_code"]
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+-- 
+2.43.0
+
