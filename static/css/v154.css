@@ -1,0 +1,61 @@
+/* V154: copyright footer, greeting line, online-users card, result-print guard */
+.site-copyright{clear:both;width:100%;box-sizing:border-box;text-align:center;font-size:.8rem;line-height:1.4;padding:14px 16px;margin:0;color:var(--muted,#64748b);overflow-wrap:anywhere}
+@media (max-width:900px){body[data-actor="1"] .site-copyright{padding-bottom:calc(84px + env(safe-area-inset-bottom,0px))}}
+@media print{.site-copyright{display:block!important;color:#444;padding:6px 0}}
+.ad-banner-greet{font-weight:600;white-space:normal}
+.online-card{padding:1rem 1.1rem;margin:0 0 1rem}
+.online-head{display:flex;align-items:center;justify-content:space-between;gap:.75rem}
+.online-title{font-size:1.05rem;margin:0;display:flex;align-items:center;gap:.5rem}
+.online-dot{width:.6rem;height:.6rem;border-radius:50%;background:#16a34a;box-shadow:0 0 0 0 rgba(22,163,74,.5);animation:onlinePulse 2s infinite}
+@keyframes onlinePulse{70%{box-shadow:0 0 0 8px rgba(22,163,74,0)}100%{box-shadow:0 0 0 0 rgba(22,163,74,0)}}
+.online-total b{font-size:1.6rem}
+.online-note{margin:.25rem 0 .6rem;font-size:.85rem}
+.online-scroll{overflow-x:auto;max-width:100%}
+.online-table th,.online-table td{white-space:nowrap}
+.online-pills{display:flex;flex-wrap:wrap;gap:.5rem;margin-bottom:.6rem}
+.online-pills span{background:rgba(22,163,74,.12);border-radius:999px;padding:.25rem .7rem;font-size:.85rem}
+.online-people{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:.35rem .9rem;font-size:.9rem}
+@media (prefers-reduced-motion:reduce){.online-dot{animation:none}}
+/* Staff who may not download results also cannot print the on-screen result pages (the print dialog would be a back door) */
+@media print{body.no-result-print main.content > *{display:none!important}
+body.no-result-print main.content::before{content:"Printing or saving results is restricted to the School Admin, Principal, Vice Principal and authorised staff.";display:block;padding:24px;font:16px system-ui,sans-serif}}
+
+/* V155: small circular live online-users counter (top bar) + list panel. Uses theme variables so every theme/dark mode applies. */
+.online-bubble-wrap{position:relative;display:inline-flex;align-items:center;flex:0 0 auto}
+.online-bubble{position:relative;width:34px;height:34px;min-width:34px;border-radius:50%;border:2px solid #16a34a;background:var(--card,var(--surface,#fff));color:var(--text,var(--ink,#0f172a));display:inline-flex;align-items:center;justify-content:center;padding:0;margin:0;cursor:pointer;font:700 .78rem/1 system-ui,sans-serif;box-shadow:0 1px 3px rgba(0,0,0,.15)}
+.online-bubble:hover{background:rgba(22,163,74,.12)}
+.online-bubble:focus-visible{outline:3px solid #2563eb;outline-offset:2px}
+.online-bubble b{font-weight:700;letter-spacing:-.02em}
+.online-bubble-dot{position:absolute;top:-3px;right:-3px;width:.6rem;height:.6rem;border-radius:50%;background:#16a34a;border:2px solid var(--card,var(--surface,#fff));animation:onlinePulse 2s infinite}
+.online-panel{position:absolute;top:calc(100% + 10px);right:0;z-index:1200;width:min(340px,calc(100vw - 24px));max-height:min(70vh,460px);display:flex;flex-direction:column;background:var(--card,var(--surface,#fff));color:var(--text,var(--ink,#0f172a));border:1px solid var(--border,rgba(100,116,139,.35));border-radius:14px;box-shadow:0 12px 32px rgba(0,0,0,.25);padding:.7rem .8rem}
+.online-panel[hidden]{display:none}
+.online-panel-head{display:flex;align-items:center;justify-content:space-between;gap:.5rem}
+.online-panel-close{border:0;background:transparent;color:inherit;font-size:1.4rem;line-height:1;min-width:32px;min-height:32px;cursor:pointer;border-radius:8px}
+.online-panel-note{margin:.1rem 0 .5rem;font-size:.78rem;color:var(--muted,#64748b)}
+.online-panel-list{list-style:none;margin:0;padding:0;overflow-y:auto;overscroll-behavior:contain}
+.online-panel-list li{display:flex;flex-direction:column;padding:.4rem .2rem;border-top:1px solid var(--border,rgba(100,116,139,.2))}
+.online-panel-list li:first-child{border-top:0}
+.online-panel-list .op-name{font-weight:600;overflow-wrap:anywhere}
+.online-panel-list small{color:var(--muted,#64748b)}
+.online-panel-list .op-empty{color:var(--muted,#64748b)}
+@media (max-width:560px){.online-panel{position:fixed;top:calc(env(safe-area-inset-top,0px) + 62px);right:12px;left:12px;width:auto}}
+@media (prefers-reduced-motion:reduce){.online-bubble-dot{animation:none}}
+
+/* V155: semantic notes that used to be hard-coded light pastels, so every theme (light AND dark) applies to them */
+.note-ok{background:#e8f5e9;color:#1b5e20}
+[data-note="warn"]{background:#fbe9e7;border:1px solid #f3c1bc;color:#7a2a20}
+.notification-card.notif-unread{background:#e8f5e9;border-left:4px solid #2e7d32;color:#1b1b1b}
+html[data-bs-theme="dark"] .note-ok{background:#12301e;color:#bbf7d0}
+html[data-bs-theme="dark"] [data-note="warn"]{background:#3a1c18;border-color:#7a3a33;color:#fecaca}
+html[data-bs-theme="dark"] .notification-card.notif-unread{background:#12301e;border-left-color:#22c55e;color:#dcfce7}
+
+/* V155: the connection chip (Online / Offline / Syncing / Failed) had light pastel fills in dark mode with light text (contrast ~1.5:1).
+   Dark variants keep each state's colour meaning and give readable text; the text span follows the chip colour explicitly. */
+html[data-bs-theme="dark"] .sh-conn,html[data-bs-theme="dark"] .sh-conn .sh-conn-text,html[data-bs-theme="dark"] .sh-conn small{color:#bbf7d0}
+html[data-bs-theme="dark"] .sh-conn{background:#12301e;border-color:#22c55e}
+html[data-bs-theme="dark"] .sh-conn[data-state=offline],html[data-bs-theme="dark"] .sh-conn[data-state=offline] .sh-conn-text,html[data-bs-theme="dark"] .sh-conn[data-state=offline] small{color:#fecaca}
+html[data-bs-theme="dark"] .sh-conn[data-state=offline]{background:#3a1c18;border-color:#ef4444}
+html[data-bs-theme="dark"] .sh-conn[data-state=syncing],html[data-bs-theme="dark"] .sh-conn[data-state=syncing] .sh-conn-text,html[data-bs-theme="dark"] .sh-conn[data-state=syncing] small{color:#bfdbfe}
+html[data-bs-theme="dark"] .sh-conn[data-state=syncing]{background:#14284a;border-color:#3b82f6}
+html[data-bs-theme="dark"] .sh-conn[data-state=failed],html[data-bs-theme="dark"] .sh-conn[data-state=failed] .sh-conn-text,html[data-bs-theme="dark"] .sh-conn[data-state=failed] small{color:#fde68a}
+html[data-bs-theme="dark"] .sh-conn[data-state=failed]{background:#3b2a0e;border-color:#f59e0b}

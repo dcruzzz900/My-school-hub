@@ -1,0 +1,58 @@
+/* Chart layer (loaded LAST, after v115-layout.css): sizing, scrolling, legends and tables for every chart in the app.
+   The charts are measured and laid out by static/js/sh-charts.js (SVG) and static/js/chart-kit.js (Chart.js); this file only provides the
+   frame they sit in, so nothing overlaps, nothing is clipped, and wide charts scroll inside their own panel instead of widening the page. */
+
+/* ---- SVG charts (sh-charts.js) ------------------------------------------------------------------------------------------------- */
+.shc2-frame{display:flex;align-items:flex-start;width:100%;min-width:0}
+.shc2-axis{flex:0 0 auto;display:block}
+.shc2-scroll{flex:1 1 0;min-width:0;overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;scrollbar-width:thin}
+.shc2-scroll:focus-visible{outline:2px solid var(--link,#1a6fe8);outline-offset:2px;border-radius:6px}
+.shc2-plot{display:block}
+.shc2-legend{display:flex;flex-wrap:wrap;gap:6px 18px;margin:0 0 10px;padding:0;font-size:.82rem;color:var(--ink)}
+.shc2-key{display:inline-flex;align-items:center;gap:6px;min-width:0}
+.shc2-key i{display:inline-block;width:13px;height:13px;border-radius:3px;flex:0 0 13px}
+.shc2-key b{font-weight:700;color:var(--navy)}
+.shc2-note{margin:0 0 8px;font-size:.78rem;color:var(--mut)}
+.shc2-hint{margin:6px 0 0;font-size:.74rem;color:var(--mut);text-align:right}
+.shc2-sep{stroke:var(--border);stroke-width:1;stroke-dasharray:3 4}
+.shc2-base{stroke:var(--mut);stroke-width:1;opacity:.55}
+.shc2-bracket{stroke:var(--mut);stroke-width:2;stroke-linecap:round;opacity:.6}
+.shc2-group{fill:var(--navy);font-weight:700}
+.shc2-bar{transition:opacity .15s}
+.shc2-bar:hover{opacity:.82}
+.shc2-table{margin-top:10px;font-size:.82rem}
+.shc2-table summary{cursor:pointer;color:var(--link,#1a6fe8);font-weight:600}
+.shc2-table table{margin:.4rem 0 0;min-width:16rem}
+.shc2-table .shc2-sum th,.shc2-table .shc2-sum td{border-top:2px solid var(--border)}
+/* the old fixed-height / scale-to-fit rules must not squash the measured plots */
+.chart-wrap .shc2-plot,.chart-wrap .shc2-axis{max-width:none;max-height:none}
+.chart-wrap[data-shc-ready]{height:auto;min-height:0}
+.ad .ad-panel>.chart-wrap[data-shc-ready]{justify-content:flex-start}
+.shc-empty{padding:28px 12px;text-align:center;color:var(--mut);font-size:.9rem}
+.ad-panels.ad-panels-one{grid-template-columns:minmax(0,1fr)!important}
+.ad-panel{min-width:0}
+
+/* ---- Chart.js charts (chart-kit.js) -------------------------------------------------------------------------------------------- */
+.chart-scroll{max-width:100%}
+.chart-wrap canvas{max-width:none}
+.rc-card{min-width:0}
+.rc-scroll{overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;scrollbar-width:thin;max-width:100%}
+.rc-scroll>.rc-body{min-width:100%}
+.rc-hint{margin:.35rem 0 0;font-size:.74rem;color:var(--mut);text-align:right}
+.rc-table table{min-width:16rem}
+
+/* ---- server-rendered SVG charts (charts.py) ------------------------------------------------------------------------------------ */
+.chart-svg-scroll{overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;max-width:100%;scrollbar-width:thin}
+.chart-svg-scroll>svg.chart{display:block;height:auto;max-width:none}
+.chart-svg-scroll text{fill:var(--ink,#12234a)}
+.chart-svg-scroll .chart-axis{fill:var(--mut,#5b6b88)}
+.chart-svg-scroll .chart-grid{stroke:var(--border,#e3e9f3)}
+.chart-legend{display:flex;flex-wrap:wrap;gap:4px 14px;margin:6px 0 0;font-size:.8rem;color:var(--ink)}
+.chart-legend i{display:inline-block;width:11px;height:11px;border-radius:2px;margin-right:6px;vertical-align:-1px}
+
+/* ---- staff + enrolment extras -------------------------------------------------------------------------------------------------- */
+.kpi-mini .kpi-split{display:flex;gap:12px;flex-wrap:wrap;margin-top:6px;font-size:.78rem;color:var(--mut)}
+.kpi-mini .kpi-split b{color:var(--ink);font-size:.95rem;margin-right:3px}
+.kpi-mini .kpi-foot{margin-top:4px;font-size:.72rem;color:var(--mut)}
+@media(max-width:600px){.shc2-legend{gap:4px 12px;font-size:.78rem}.shc2-hint{text-align:left}}
+@media print{.shc2-scroll,.chart-svg-scroll,.rc-scroll{overflow:visible}}

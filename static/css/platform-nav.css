@@ -1,0 +1,26 @@
+/* Super Admin sidebar (V154).
+   ROOT CAUSE of "menu items do nothing" on tablets and phones: style.css lifts the dimmed backdrop to z-index 1000 at <=1000px, and lifts
+   the staff sidebar (.app-sidebar) to 1001 -- but the Super Admin sidebar is a plain .sidebar (z-index 50), so the backdrop sat on top of it
+   and swallowed every tap. The Super Admin drawer is now above its backdrop at every width. */
+.platform-shell > aside.sidebar{z-index:1001;max-width:86vw;height:100vh;height:100dvh;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
+body.platform-body .sidebar-backdrop{z-index:1000}
+body.platform-body .sidebar-backdrop.show{display:block;opacity:1;pointer-events:auto}
+.platform-shell .topbar.platform-top{z-index:40}
+.platform-shell > aside.sidebar nav{padding-bottom:24px}
+
+/* rows with a submenu */
+#platformNav .nav-row{display:flex;align-items:stretch}
+#platformNav .nav-row > .nav-item{flex:1;min-width:0}
+#platformNav .nav-toggle{flex:0 0 44px;min-height:44px;border:0;background:transparent;color:inherit;cursor:pointer;border-radius:10px;font-size:1rem;line-height:1;display:grid;place-items:center;opacity:.85}
+#platformNav .nav-toggle:hover,#platformNav .nav-toggle:focus-visible{background:rgba(255,255,255,.12);opacity:1;outline:none}
+#platformNav .nav-toggle:focus-visible{box-shadow:0 0 0 2px rgba(255,255,255,.7)}
+#platformNav .nav-toggle span{display:inline-block;transition:transform .18s ease}
+#platformNav .nav-toggle[aria-expanded="true"] span{transform:rotate(180deg)}
+#platformNav .nav-sub{margin:2px 0 6px 18px;padding-left:10px;border-left:1px solid rgba(255,255,255,.18);display:flex;flex-direction:column;gap:2px}
+#platformNav .nav-sub[hidden]{display:none}
+#platformNav .nav-sub-item{display:block;padding:9px 12px;min-height:40px;border-radius:9px;color:inherit;text-decoration:none;font-size:.92rem;opacity:.9}
+#platformNav .nav-sub-item:hover,#platformNav .nav-sub-item:focus-visible{background:rgba(255,255,255,.12);opacity:1;outline:none}
+#platformNav .nav-sub-item.active{background:rgba(255,255,255,.2);font-weight:700;opacity:1}
+#platformNav .nav-item.active{background:rgba(255,255,255,.18);font-weight:700}
+#platformNav a{touch-action:manipulation}
+@media (prefers-reduced-motion:reduce){#platformNav .nav-toggle span{transition:none}}

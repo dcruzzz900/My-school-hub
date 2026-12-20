@@ -1,0 +1,54 @@
+/* V155 theme consistency layer - loaded LAST so it wins over the generated dark sheet. Hand-written; tools/theme_audit.py is the regression check
+   (contrast >= 4.5:1 for text, no light panels / controls in dark mode, sample components included). */
+:root{--site-copy:#475569}
+html[data-bs-theme="dark"]{--site-copy:#a9b8d0}
+.site-copyright{color:var(--site-copy)}
+
+/* connection chip (Online / Offline / Syncing / Failed): dark counterparts - the light chip kept light text in dark mode (contrast 1.5:1) */
+html[data-bs-theme="dark"] .sh-conn{color:#b7f0cc;background:#10301f;border-color:#2a7a4b}
+html[data-bs-theme="dark"] .sh-conn .sh-conn-text,html[data-bs-theme="dark"] .sh-conn small{color:inherit}
+html[data-bs-theme="dark"] .sh-conn[data-state=offline]{color:#fecaca;background:#3b1414;border-color:#b91c1c}
+html[data-bs-theme="dark"] .sh-conn[data-state=syncing]{color:#bfdbfe;background:#10264d;border-color:#3b82f6}
+html[data-bs-theme="dark"] .sh-conn[data-state=failed]{color:#fde68a;background:#3a2a06;border-color:#d97706}
+
+/* preformatted text, pagination, inline-styled light panels */
+html[data-bs-theme="dark"] pre,html[data-bs-theme="dark"] code,html[data-bs-theme="dark"] kbd,html[data-bs-theme="dark"] samp{color:inherit}
+html[data-bs-theme="dark"] .page-item.active .page-link{background:#2563eb!important;border-color:#2563eb!important;color:#fff!important}
+html[data-bs-theme="dark"] .page-item:not(.active) .page-link{color:#9cc3ff}
+html[data-bs-theme="dark"] [style*="background:#f4f7fb"],html[data-bs-theme="dark"] [style*="background: #f4f7fb"],html[data-bs-theme="dark"] [style*="background-color:#f4f7fb"]{background:#1b2433!important}
+html[data-bs-theme="dark"] [style*="background:#eceff1"],html[data-bs-theme="dark"] [style*="background: #eceff1"],html[data-bs-theme="dark"] [style*="background-color:#eceff1"]{background:#212b3a!important}
+html[data-bs-theme="dark"] [style*="background:#f0f0f0"],html[data-bs-theme="dark"] [style*="background: #f0f0f0"],html[data-bs-theme="dark"] [style*="background-color:#f0f0f0"]{background:#222c3b!important}
+html[data-bs-theme="dark"] [style*="background:#cbd5e1"],html[data-bs-theme="dark"] [style*="background: #cbd5e1"],html[data-bs-theme="dark"] [style*="background-color:#cbd5e1"]{background:#334155!important}
+html[data-bs-theme="dark"] [style*="background:#e5e7eb"],html[data-bs-theme="dark"] [style*="background: #e5e7eb"],html[data-bs-theme="dark"] [style*="background-color:#e5e7eb"]{background:#334155!important}
+
+
+
+
+/* paired light 'chips' (status badges: inline dark text on a light tint) are deliberately left as light chips in dark mode */
+
+/* ---------------- light-mode contrast fixes (WCAG AA 4.5:1) ---------------- */
+html:not([data-bs-theme="dark"]){--link-ink:#1a56c8;--link-ink:color-mix(in srgb,var(--theme-primary,#1f6feb) 76%,#000)}
+html:not([data-bs-theme="dark"]) a:not([class]),
+html:not([data-bs-theme="dark"]) .nav-link,html:not([data-bs-theme="dark"]) .dropdown-item,html:not([data-bs-theme="dark"]) .page-link,
+html:not([data-bs-theme="dark"]) details.hlp summary.hlp-t{color:var(--link-ink)}
+html:not([data-bs-theme="dark"]) .page-item.active .page-link{background:var(--theme-primary,#1f6feb);border-color:var(--theme-primary,#1f6feb);color:var(--theme-primary-ink,#fff)}
+/* grey placeholders and muted inline text */
+html:not([data-bs-theme="dark"]) [style*="color:#999"],html:not([data-bs-theme="dark"]) [style*="color: #999"],
+html:not([data-bs-theme="dark"]) [style*="color:#94a3b8"],html:not([data-bs-theme="dark"]) [style*="color:#888"],html:not([data-bs-theme="dark"]) [style*="color:#aaa"]{color:#5b6677!important}
+html:not([data-bs-theme="dark"]) .badge:not([style*="background"]):not([class*="badge-"]):not([class*="bg-"]){color:#455468}
+html:not([data-bs-theme="dark"]) .status-badge{color:#475569}
+html:not([data-bs-theme="dark"]) .text-danger{color:#be123c!important}
+html:not([data-bs-theme="dark"]) .t-ok{color:#047857}html:not([data-bs-theme="dark"]) .t-warn{color:#b45309}
+html .badge[style*="background:#c99a2e"],html:not([data-bs-theme="dark"]) .badge[style*="background:#c99a2e"]{color:#3b2a00}
+/* row headers must not inherit the white header-cell colour; labels inside the navy header row stay light */
+html:not([data-bs-theme="dark"]) tbody th[scope="row"],html:not([data-bs-theme="dark"]) tbody th:first-child:not([scope="col"]){color:#0f172a}
+thead th .muted,thead th small,thead th .rt-l,th[scope="col"] .muted,th[scope="col"] small{color:#dbe6ff!important}
+.ai-nav em,.nav-item.ai-nav em,.app-sidebar .nav-item.ai-nav em{background:rgba(0,0,0,.32)!important;color:#fff!important}
+/* my own counter: explicit colours (it must never inherit a white topbar colour onto a light circle) */
+.oc-btn{color:#14532d}
+html[data-bs-theme="dark"] .oc-btn{color:#bbf7d0}
+
+/* outline-style quick links use the raw brand colour as TEXT on a pale surface: use the darker link ink there (light theme only) */
+html:not([data-bs-theme="dark"]) .quick-links a.btn{color:var(--link-ink)}
+/* status badges that carry only a dark inline background (Active / Archived / Suspended) must show white text in BOTH themes (they inherited red) */
+.badge[style*="background:#1d7a4c"],.badge[style*="background:#b3261e"],.badge[style*="background:#666"]{color:#fff!important}
