@@ -390,61 +390,54 @@ def test_job_lifecycle_and_ownership():
     assert set(view) == {"id", "status", "filename", "kind", "bytes", "error"} and "school_id" not in view
 
 
-def test_inline_runner_writes_the_pdf_and_marks_done():
+def _render_next(s, render):
+    job = s.claim_next()
+    pdf_jobs.run_job(s, job, lambda _job: render())
+    return s.read(job["id"])
+
+
+def test_a_rendered_job_writes_the_pdf_and_is_completed():
     s = store()
-    r = pdf_jobs.PdfJobRunner(s, inline=True)
-    job = s.create(kind="k", school_id=1, user_id=1, filename="r.pdf")
-    r.submit(job, lambda: io.BytesIO(PDF))
-    done = s.read(job["id"])
-    assert done["status"] == "done" and done["bytes"] == len(PDF) and Path(s.pdf_path(job["id"])).read_bytes() == PDF
+    s.create(kind="k", school_id=1, user_id=1, filename="r.pdf")
+    done = _render_next(s, lambda: io.BytesIO(PDF))
+    assert done["status"] == "completed" and done["bytes"] == len(PDF) and Path(s.pdf_path(done["id"])).read_bytes() == PDF
     assert not [f for f in os.listdir(s.dir) if f.endswith(".tmp")]
-
-
-def test_context_wrapper_is_used_around_the_render():
-    s = store()
-    seen = []
-    r = pdf_jobs.PdfJobRunner(s, inline=True)
-    job = s.create(kind="k", school_id=1, user_id=1, filename="r.pdf")
-    r.submit(job, lambda: seen.append("render") or PDF, context=lambda fn: (seen.append("enter"), fn())[1])
-    assert seen == ["enter", "render"] and s.read(job["id"])["status"] == "done"
 
 
 def test_render_errors_and_non_pdf_output_fail_the_job_but_not_the_worker():
     s = store()
-    r = pdf_jobs.PdfJobRunner(s, inline=True)
-    a = s.create(kind="k", school_id=1, user_id=1, filename="a.pdf")
-    r.submit(a, lambda: (_ for _ in ()).throw(RuntimeError("chromium crashed")))
-    b = s.create(kind="k", school_id=1, user_id=1, filename="b.pdf")
-    r.submit(b, lambda: b"<html>not a pdf</html>")
-    c = s.create(kind="k", school_id=1, user_id=1, filename="c.pdf")
-    r.submit(c, lambda: PDF)
-    assert s.read(a["id"])["status"] == "failed" and "chromium crashed" in s.read(a["id"])["error"]
-    assert s.read(b["id"])["status"] == "failed" and not os.path.exists(s.pdf_path(b["id"]))
-    assert s.read(c["id"])["status"] == "done"
-    assert pdf_jobs.public_view(s.read(a["id"]))["error"]                          # the user is told why
+    for name in ("a", "b", "c"):
+        s.create(kind="k", school_id=1, user_id=1, filename=f"{name}.pdf")
+    a = _render_next(s, lambda: (_ for _ in ()).throw(RuntimeError("chromium crashed")))
+    b = _render_next(s, lambda: b"<html>not a pdf</html>")
+    c = _render_next(s, lambda: PDF)
+    assert a["status"] == "failed" and "chromium crashed" in a["error"]
+    assert b["status"] == "failed" and not os.path.exists(s.pdf_path(b["id"]))
+    assert c["status"] == "completed"
+    assert pdf_jobs.public_view(a)["error"]                                          # the user is told why
 
 
-def test_threaded_runner_completes_in_the_background_and_limits_concurrency():
+def test_background_consumer_runs_one_job_at_a_time_on_a_daemon_thread():
     s = store()
-    r = pdf_jobs.PdfJobRunner(s, workers=1)
     gate, running, peak = threading.Event(), [0], [0]
 
-    def slow():
+    def slow(_job):
         running[0] += 1; peak[0] = max(peak[0], running[0])
         gate.wait(5)
         running[0] -= 1
         return PDF
     jobs = [s.create(kind="k", school_id=i, user_id=1, filename=f"{i}.pdf") for i in range(3)]
-    for j in jobs:
-        r.submit(j, slow)
-    time.sleep(0.2)
-    assert s.read(jobs[0]["id"])["status"] == "running" and s.read(jobs[1]["id"])["status"] == "queued"
+    consumer = pdf_jobs.LocalConsumer(s, slow)
+    consumer.kick()
+    time.sleep(0.3)
+    assert s.read(jobs[0]["id"])["status"] == "processing" and s.read(jobs[1]["id"])["status"] == "queued"
+    assert consumer._thread.daemon                                                  # never holds up shutdown
     gate.set()
     for _ in range(100):
-        if all(s.read(j["id"])["status"] == "done" for j in jobs):
+        if all(s.read(j["id"])["status"] == "completed" for j in jobs):
             break
         time.sleep(0.05)
-    assert all(s.read(j["id"])["status"] == "done" for j in jobs) and peak[0] == 1
+    assert all(s.read(j["id"])["status"] == "completed" for j in jobs) and peak[0] == 1
 
 
 def test_per_school_active_job_limit():
@@ -461,10 +454,9 @@ def test_per_school_active_job_limit():
 
 def test_finished_jobs_do_not_count_toward_the_limit():
     s = store(max_active_per_school=1)
-    r = pdf_jobs.PdfJobRunner(s, inline=True)
     for _ in range(3):
-        j = s.create(kind="k", school_id=1, user_id=1, filename="x.pdf")
-        r.submit(j, lambda: PDF)
+        s.create(kind="k", school_id=1, user_id=1, filename="x.pdf")
+        assert _render_next(s, lambda: PDF)["status"] == "completed"
 
 
 def test_interrupted_jobs_are_reported_failed_instead_of_polling_forever():
@@ -493,7 +485,7 @@ def test_job_state_writes_are_atomic_and_leave_no_tmp_files():
     s = store()
     job = s.create(kind="k", school_id=1, user_id=1, filename="x.pdf")
     for _ in range(20):
-        s.update(job["id"], status="running")
+        s.update(job["id"], status="processing")
     assert not [f for f in os.listdir(s.dir) if f.endswith(".tmp")]
 
 

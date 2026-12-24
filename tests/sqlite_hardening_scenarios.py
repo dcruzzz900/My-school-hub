@@ -180,9 +180,9 @@ r, job = start("/class/1/results_pdf?term_id=1&background=1")
 check("background mode redirects to a status page", r.status_code == 302 and job, r.headers.get("Location"))
 page = admin.get(f"/pdf-jobs/{job}")
 check("status page renders for the owner", page.status_code == 200 and "Preparing your PDF" in html(page))
-check("job finishes", wait_for(lambda: admin.get(f"/pdf-jobs/{job}/status").get_json()["status"] in ("done", "failed")))
+check("job finishes", wait_for(lambda: admin.get(f"/pdf-jobs/{job}/status").get_json()["status"] in ("completed", "failed")))
 st = admin.get(f"/pdf-jobs/{job}/status").get_json()
-check("job completed successfully", st["status"] == "done" and st["bytes"] > 1000, st)
+check("job completed successfully", st["status"] == "completed" and st["bytes"] > 1000, st)
 check("status JSON exposes no school/user ids or paths", not ({"school_id", "user_id", "path"} & set(st)))
 dl = admin.get(f"/pdf-jobs/{job}/download")
 check("download returns the PDF as an attachment", dl.status_code == 200 and dl.data[:4] == b"%PDF" and "attachment" in dl.headers.get("Content-Disposition", ""), dl.status_code)
@@ -203,7 +203,7 @@ check("no job was created for the refused request", all(store.read(n[:-5])["scho
 # broadsheet in the background
 r, bjob = start("/broadsheet/1/pdf?term_id=1&background=1")
 check("broadsheet background redirects to a status page", r.status_code == 302 and bjob)
-check("broadsheet job finishes", wait_for(lambda: admin.get(f"/pdf-jobs/{bjob}/status").get_json()["status"] == "done"))
+check("broadsheet job finishes", wait_for(lambda: admin.get(f"/pdf-jobs/{bjob}/status").get_json()["status"] == "completed"))
 check("broadsheet download is a PDF", admin.get(f"/pdf-jobs/{bjob}/download").data[:4] == b"%PDF")
 
 # a failing render is reported, and the worker keeps working
@@ -215,7 +215,7 @@ check("the failure message reaches the user", "renderer exploded" in (admin.get(
 check("a failed job has nothing to download", admin.get(f"/pdf-jobs/{fjob}/download").status_code == 404)
 A.build_class_results_pdf = real_builder
 r, again = start("/class/1/results_pdf?term_id=1&background=1")
-check("the worker survived the failure", wait_for(lambda: admin.get(f"/pdf-jobs/{again}/status").get_json()["status"] == "done"))
+check("the worker survived the failure", wait_for(lambda: admin.get(f"/pdf-jobs/{again}/status").get_json()["status"] == "completed"))
 
 # ------------------------------------------------------------------ 5. a long render never holds a database transaction
 gate, started = threading.Event(), threading.Event()
@@ -236,17 +236,17 @@ w.execute("UPDATE schools SET name=name WHERE id=1")
 w.commit()
 w.close()
 check("a database write succeeds immediately while a PDF is rendering", time.time() - t0 < 1.0, time.time() - t0)
-check("the page that serves status is responsive meanwhile", admin.get(f"/pdf-jobs/{sjob}/status").get_json()["status"] == "running")
+check("the page that serves status is responsive meanwhile", admin.get(f"/pdf-jobs/{sjob}/status").get_json()["status"] == "processing")
 
 # per-school queue limit
 store.max_active = 2
-r2, j2 = start("/class/1/results_pdf?term_id=1&background=1")          # second active job (queued behind the slow one)
-r3 = admin.get("/class/1/results_pdf?term_id=1&background=1")          # third: over the limit
+r2, j2 = start("/broadsheet/1/pdf?term_id=1&background=1")          # second active job (queued behind the slow one)
+r3 = admin.get("/broadsheet/1/pdf?term_id=1&background=1&scale=1.1")          # third: over the limit
 check("over the per-school limit the request is refused with a message, no job created",
       r3.status_code == 302 and "/pdf-jobs/" not in r3.headers.get("Location", ""), r3.headers.get("Location"))
 check("...and the message says why", "already in progress" in html(admin.get(r3.headers.get("Location", "/dashboard"))), "")
 gate.set()
-check("queued jobs complete once the slow one is released", wait_for(lambda: all(admin.get(f"/pdf-jobs/{j}/status").get_json()["status"] == "done" for j in (sjob, j2))))
+check("queued jobs complete once the slow one is released", wait_for(lambda: all(admin.get(f"/pdf-jobs/{j}/status").get_json()["status"] == "completed" for j in (sjob, j2))))
 A.build_class_results_pdf = real_builder
 store.max_active = 3
 
