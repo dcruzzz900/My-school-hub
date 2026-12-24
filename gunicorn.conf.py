@@ -9,10 +9,57 @@ into that file, which can destroy a SQLite header. This guard:
 No effect on gunicorn versions without this pipe.
 """
 import os
+import subprocess
+import sys
 import traceback
 from functools import partial
 
 HIGH_FD = 700
+
+# ---------------------------------------------------------------------------------------------- dedicated PDF worker
+# PDF_JOB_MODE=external: one worker process per Gunicorn MASTER (never one per web worker), inside the same service so it
+#                        shares the persistent disk; web workers only queue jobs.
+# PDF_JOB_MODE=thread:   the same persistent queue, rendered by a daemon thread in the web worker.
+# Unset: chosen by the instance's memory. A separate renderer loads a second copy of the app (about 95 MB more at peak),
+# which can push a 512 MB instance out of memory while Chromium is running.
+EXTERNAL_MIN_BYTES = 900 * 1024 * 1024
+
+
+def default_pdf_mode(paths=("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes")):
+    for path in paths:
+        try:
+            with open(path) as fh:
+                raw = fh.read().strip()
+        except OSError:
+            continue
+        if raw.isdigit():
+            return "external" if int(raw) >= EXTERNAL_MIN_BYTES else "thread"
+        break                                       # "max": no limit
+    return "external"
+
+
+os.environ.setdefault("PDF_JOB_MODE", default_pdf_mode())
+
+
+def when_ready(server):
+    server.pdf_worker = None
+    server.log.info("pdf job mode: %s", os.environ.get("PDF_JOB_MODE"))
+    if os.environ.get("PDF_JOB_MODE") != "external":
+        return
+    here = os.path.dirname(os.path.abspath(__file__))
+    server.pdf_worker = subprocess.Popen([sys.executable, os.path.join(here, "pdf_worker.py")], cwd=here)
+    server.log.info("pdf worker started (pid %s)", server.pdf_worker.pid)
+
+
+def on_exit(server):
+    proc = getattr(server, "pdf_worker", None)
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=28)
+    except subprocess.TimeoutExpired:
+        proc.kill()
 
 
 def post_worker_init(worker):

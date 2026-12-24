@@ -13,6 +13,7 @@ import db_failover as _fo
 # persistent volume (e.g. DATA_DIR=/data). Left unset, behaviour is unchanged.
 # On Render (or with REQUIRE_PERSISTENT_DISK=1) persistent_storage refuses to start unless DATA_DIR is on the mounted
 # disk, so the database can never silently land on temporary storage.
+import perf_monitor
 import persistent_storage
 INSTANCE_DIR = persistent_storage.resolve_data_dir(os.path.join(os.path.dirname(__file__), "instance"))
 DB_PATH = os.path.join(INSTANCE_DIR, persistent_storage.DB_FILE_NAME)
@@ -64,9 +65,13 @@ _sqlite_ready_lock = __import__("threading").Lock()
 _sqlite_ready = False
 
 
+class _TimedTrackedConnection(perf_monitor.TimedConnection, _fo.TrackedConnection):
+    pass
+
+
 def _sqlite_connect(track=True, create=False):
     # In fallback the connection records whether SQLite was written to, which decides if returning to PostgreSQL is safe.
-    factory = _fo.TrackedConnection if (track and _fo.in_fallback()) else sqlite3.Connection
+    factory = _TimedTrackedConnection if (track and _fo.in_fallback()) else perf_monitor.TimedConnection
     if persistent_storage.persistence_required() and not create:
         # mode=rw never creates: a database that vanishes while running must not come back as an empty file.
         conn = sqlite3.connect(Path(DB_PATH).absolute().as_uri() + "?mode=rw", uri=True, timeout=30, factory=factory)
@@ -113,7 +118,7 @@ def get_db():
             # not postgresql:// / postgres:// raises ValueError here: a configuration mistake is
             # never hidden by the fallback.
             from pg_runtime.postgres_dbapi import PostgresConnectionAdapter
-            return PostgresConnectionAdapter()
+            return perf_monitor.instrument(PostgresConnectionAdapter())
         except ValueError:
             raise
         except Exception as exc:

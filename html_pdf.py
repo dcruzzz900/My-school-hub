@@ -9,9 +9,12 @@ tenant isolation and permissions apply exactly as they do for the browser; any r
 If no Chromium is installed render_documents() returns None and the caller falls back to the older reportlab builder.
 """
 import io
+import os
 import logging
 import threading
 from urllib.parse import urlparse
+
+import perf_monitor
 
 log = logging.getLogger("html_pdf")
 _lock = threading.Lock()
@@ -45,10 +48,17 @@ IMAGES_READY_JS = """() => Promise.all(Array.from(document.images).map(img =>
 
 
 def render_documents(app, session_data, documents, probe=None):
+    with perf_monitor.timed("pdf_ms"):
+        return _render_documents(app, session_data, documents, probe)
+
+
+def _render_documents(app, session_data, documents, probe=None):
     """documents: list of full HTML strings. Returns a list of PDF bytes (one per document) or None if unavailable."""
     if not documents or not engine_available():
         return None
     from playwright.sync_api import sync_playwright
+    # Playwright's Node driver sizes its memory for a big machine unless told otherwise (saves about 70 MB here).
+    os.environ.setdefault("NODE_OPTIONS", "--max-old-space-size=96 --max-semi-space-size=2")
     client = app.test_client()
     with client.session_transaction() as s:
         s.update(session_data)

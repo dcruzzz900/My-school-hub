@@ -3,12 +3,14 @@ parent passports. Registered from app.py with register_v62_routes(app, helpers).
 the signed-in session, never from the URL or a form."""
 from passport_fit import fit_passport   # V107
 import datetime
+import hashlib
 import re
 import sqlite3
 
 from flask import abort, flash, redirect, render_template, request, send_from_directory, session, url_for
 
 import profile_core as pc
+from file_storage import NS_LOGOS
 
 COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 HEADER_LAYOUTS = [("logo-left", "Logo left of the text"), ("logo-center", "Logo above the text"), ("logo-right", "Logo right of the text"), ("no-logo", "No logo")]
@@ -59,6 +61,32 @@ def register_v62_routes(app, h):
         return (request.headers.get("X-Forwarded-For", request.remote_addr or "")[:64].split(",")[0]).strip()
 
     # ===================================================================== RESULT DISPLAY SETTINGS (the one place)
+    def preview_logo_url():
+        """The preview links to the logo instead of repeating it as base64 in the page and in every live-preview answer."""
+        conn_ = get_db()
+        try:
+            row = conn_.execute("SELECT logo_filename FROM schools WHERE id=?", (sid(),)).fetchone()
+        finally:
+            conn_.close()
+        if not row or not row["logo_filename"]:
+            return None
+        version = hashlib.sha1(row["logo_filename"].encode()).hexdigest()[:8]
+        return url_for("result_display_logo", v=version)
+
+    @app.route("/admin/result-display-settings/logo")
+    @login_required("admin", "sub_admin")
+    def result_display_logo():
+        conn = get_db()
+        try:
+            row = conn.execute("SELECT logo_filename FROM schools WHERE id=?", (sid(),)).fetchone()     # own school only, from the session
+        finally:
+            conn.close()
+        if not row or not row["logo_filename"]:
+            abort(404)
+        response = fs_http.serve(STORAGE, NS_LOGOS, row["logo_filename"])
+        response.headers["Cache-Control"] = "private, max-age=300"
+        return response
+
     def sample_result(conn, cfg_rs, cumulative_enabled=False):
         """Realistic fake data rendered through the SAME sheet component, so the preview always matches print/PDF.
         V99: when the school has Cumulative/Annual Results switched on, the preview now builds a fake
@@ -230,22 +258,18 @@ def register_v62_routes(app, h):
                 school = {**dict(school), "pdf_font": pdf_font, "auto_teacher_comment": 1 if f.get("auto_teacher_comment") else 0,
                           "auto_principal_comment": 1 if f.get("auto_principal_comment") else 0, "cumulative_enabled": 1 if f.get("cumulative_enabled") else 0}
             # live sample through the real sheet component
-            preview_rs = result_sheet_settings(conn, sid())
+            preview_rs = result_sheet_settings(conn, sid(), logo_url=preview_logo_url())
             if request.method == "POST" and errors:
                 preview = None
             else:
                 preview = sample_result(conn, preview_rs, cumulative_enabled=bool(school["cumulative_enabled"]))
-            style_previews = []
-            if preview:
-                for key, label, desc in RESULT_TEMPLATES:
-                    style_previews.append((key, label, desc, {**preview, "rs": {**preview["rs"], "template": key}}))
-            return render_template("result_display_settings.html", cfg=cfg, school=school, sections=SECTIONS, labels=labels, templates=RESULT_TEMPLATES, style_previews=style_previews,
+            return render_template("result_display_settings.html", cfg=cfg, school=school, sections=SECTIONS, labels=labels, templates=RESULT_TEMPLATES,
                                    header_layouts=HEADER_LAYOUTS, text_aligns=TEXT_ALIGNS, signature_layouts=SIGNATURE_LAYOUTS, pdf_fonts=PDF_FONT_CHOICES, errors=errors,
                                    page_orientations=PAGE_ORIENTATIONS, font_scales=FONT_SCALE_CHOICES,
                                    paper_sizes=PAPER_SIZE_CHOICES, custom_mm_min=CUSTOM_MM_MIN, custom_mm_max=CUSTOM_MM_MAX,
                                    preview=preview, terms=terms,
                                    paper_dims={name: list(h["paper_dims_mm"]({"paper_size": name, "custom_width_mm": cfg.get("custom_width_mm"), "custom_height_mm": cfg.get("custom_height_mm")})) for name, _l in PAPER_SIZE_CHOICES},
-                                   resumption_dates={t["id"]: conn.execute("SELECT resumption_date FROM terms WHERE id=?", (t["id"],)).fetchone()[0] for t in terms}), (422 if errors else 200)
+                                   resumption_dates={t["id"]: t["resumption_date"] for t in terms}), (422 if errors else 200)
         finally:
             conn.close()
 
@@ -296,7 +320,7 @@ def register_v62_routes(app, h):
                     over["custom_width_mm"], over["custom_height_mm"] = min(w, hh), max(w, hh)
                 except (TypeError, ValueError):
                     invalid.append("paper_size"); over["paper_size"] = saved.get("paper_size") if hasattr(saved, "get") else saved["paper_size"]
-            rs = result_sheet_settings(conn, sid(), cfg_override=over)
+            rs = result_sheet_settings(conn, sid(), cfg_override=over, logo_url=preview_logo_url())
             if v.get("pdf_font") in PDF_FONT_CHOICES:
                 rs["pdf_font"] = v["pdf_font"]
             cum = v.get("cumulative_enabled") in (1, "1", True, "on", "true") if "cumulative_enabled" in v else bool(school["cumulative_enabled"])

@@ -33,6 +33,7 @@ services:
         value: "1"
       - key: PRESENCE_DB_PATH          # disposable online-user data, separate from school.db
         value: /var/data/presence.db
+      # PDF_JOB_MODE is chosen from the instance's memory when unset (docs/PERFORMANCE_AND_PDF_WORKER.md).
       - key: SECRET_KEY
         generateValue: true
       # V149 file storage. "local" keeps uploads on the persistent disk (staging default).
