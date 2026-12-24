@@ -5,6 +5,9 @@
 <div class="card" style="max-width:640px;padding:1.2rem 1.4rem" id="pdf-job" data-status-url="{{ url_for('pdf_job_status', job_id=job.id) }}" data-download-url="{{ url_for('pdf_job_download', job_id=job.id) }}">
   <p style="margin:0 0 .4rem"><strong>{{ job.filename }}</strong></p>
   <p id="pdf-job-message" style="margin:0 0 .8rem">Your document is being prepared in the background. You can keep this page open or come back to it later &mdash; nothing is lost if you leave.</p>
+  {% if request.args.get('simple') %}<p class="small text-muted">Large class: this file is made with the lighter PDF maker. It uses your selected design, but spacing and fonts can differ slightly from the on-screen sheet.</p>{% endif %}
+  <form method="post" action="{{ url_for('pdf_job_retry', job_id=job.id) }}" id="pdf-job-retry" style="display:{{ 'block' if job.status == 'failed' else 'none' }};margin:0 0 .6rem">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-primary" type="submit">Try again</button></form>
   <p id="pdf-job-actions" style="margin:0">
     <a class="btn btn-primary" id="pdf-job-download" href="{{ url_for('pdf_job_download', job_id=job.id) }}" style="display:none">&#11015; Download PDF</a>
     <a class="btn" id="pdf-job-back" href="{{ back_url or url_for('dashboard') }}">Back</a>
@@ -21,9 +24,9 @@
     fetch(box.dataset.statusUrl,{credentials:'same-origin',headers:{'Accept':'application/json'},cache:'no-store'})
       .then(function(r){ if(!r.ok) throw new Error(r.status); return r.json(); })
       .then(function(j){
-        if(j.status==='done'){ show('Your PDF is ready.'); dl.style.display='inline-block'; window.location.href=box.dataset.downloadUrl; return; }
-        if(j.status==='failed'){ show(j.error||'The PDF could not be prepared. Please go back and try again.'); return; }
-        show(j.status==='running' ? 'Rendering the pages\u2026' : 'Waiting for its turn\u2026');
+        if(j.status==='completed'){ show('Your PDF is ready.'); dl.style.display='inline-block'; window.location.href=box.dataset.downloadUrl; return; }
+        if(j.status==='failed'){ show(j.error||'The PDF could not be prepared. Please try again.'); document.getElementById('pdf-job-retry').style.display='block'; return; }
+        show(j.status!=='processing' ? 'Waiting for its turn\u2026' : j.progress ? j.progress.done+' of '+j.progress.total+' students prepared\u2026' : 'Rendering the pages\u2026');
         delay=Math.min(5000, delay+500); setTimeout(poll, delay);
       })
       .catch(function(){ if(tries<60){ show('Checking again\u2026'); setTimeout(poll, 4000);} else { show('Lost contact with the server. Reload this page to check again.'); } });
